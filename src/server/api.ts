@@ -1,4 +1,5 @@
 import { HttpError } from "../internal/http-error";
+import { markOwnedResponse } from "../internal/owned-response";
 import type { EventState } from "./event";
 import { guardList, runGuards } from "./guard";
 import { json, readJson, readJsonLimited, text } from "./json";
@@ -17,9 +18,19 @@ import type {
 import { validate } from "./validate";
 
 const METHODS: readonly HttpMethod[] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+const METHOD_SET: ReadonlySet<string> = /* @__PURE__ */ new Set(METHODS);
 /** The handler keys of a module: the methods, and `ALL` (every method the module does not export by name). */
 const HANDLER_KEYS: readonly string[] = [...METHODS, "ALL"];
-const MODULE_KEYS: ReadonlySet<string> = new Set([...HANDLER_KEYS, "csrf", "middleware"]);
+const MODULE_KEYS: ReadonlySet<string> = /* @__PURE__ */ new Set([
+  ...HANDLER_KEYS,
+  "csrf",
+  "middleware",
+]);
+
+function resolveHandler(module: ApiModule, method: string): ApiHandler | undefined {
+  if (!METHOD_SET.has(method)) return undefined;
+  return module[method as HttpMethod] ?? module.ALL ?? (method === "HEAD" ? module.GET : undefined);
+}
 
 /**
  * Defines an API route module. It is an identity function with validation: it checks that every
@@ -185,11 +196,7 @@ const bodyLimits = new WeakMap<ApiHandler, number>();
  * @internal
  */
 export function bodyLimitOf(module: ApiModule, method: string): number | undefined {
-  const known = (METHODS as readonly string[]).includes(method);
-  const own = known ? module[method as HttpMethod] : undefined;
-  const handler: ApiHandler | undefined = !known
-    ? undefined
-    : (own ?? module.ALL ?? (method === "HEAD" ? module.GET : undefined));
+  const handler = resolveHandler(module, method);
   return handler === undefined ? undefined : bodyLimits.get(handler);
 }
 
@@ -206,13 +213,15 @@ function queryObject(url: URL): Record<string, unknown> {
 }
 
 /** Turns a handler result into a response. @internal */
-export function toResponse(result: ApiResult): Response {
+export function toResponse(result: ApiResult, owner?: RequestEvent): Response {
   if (result instanceof Response) return result;
-  if (result === undefined || result === null) return new Response(null, { status: 204 });
-  if (typeof result === "string") return text(result);
+  if (result === undefined || result === null) {
+    return markOwnedResponse(new Response(null, { status: 204 }), owner);
+  }
+  if (typeof result === "string") return markOwnedResponse(text(result), owner);
   // A stream is sent chunk by chunk, not serialized as JSON (use a Response to set its status or headers).
-  if (result instanceof ReadableStream) return new Response(result);
-  return json(result);
+  if (result instanceof ReadableStream) return markOwnedResponse(new Response(result), owner);
+  return markOwnedResponse(json(result), owner);
 }
 
 /**
@@ -222,7 +231,7 @@ export function toResponse(result: ApiResult): Response {
  * @internal
  */
 export function answersMethod(module: ApiModule, method: string): boolean {
-  return (allowedMethods(module) as string[]).includes(method);
+  return method === "OPTIONS" || typeof resolveHandler(module, method) === "function";
 }
 
 /**
@@ -263,32 +272,41 @@ export function allowOf(methods: readonly string[]): string {
  * @returns The response.
  * @internal
  */
-export async function dispatchApi(
+export function dispatchApi(
   event: EventState,
   module: ApiModule,
   extra: readonly string[] = [],
-): Promise<Response> {
+): Response | Promise<Response> {
   const method = event.method;
-  const allow = allowOf([...allowedMethods(module), ...extra]);
-  const known = (METHODS as readonly string[]).includes(method);
-  const own = known ? module[method as HttpMethod] : undefined;
-  const handler: ApiHandler | undefined = !known
-    ? undefined
-    : (own ?? module.ALL ?? (method === "HEAD" ? module.GET : undefined));
+  const handler = resolveHandler(module, method);
   if (handler === undefined) {
-    if (method === "OPTIONS") return new Response(null, { status: 204, headers: { allow } });
+    const allow = allowOf([...allowedMethods(module), ...extra]);
+    if (method === "OPTIONS") {
+      return markOwnedResponse(new Response(null, { status: 204, headers: { allow } }), event);
+    }
     throw new HttpError(405, "Method Not Allowed", { headers: { allow } });
   }
-  const response = await runMiddleware(module.middleware ?? [], event, async () =>
-    toResponse(await handler(event)),
-  );
-  if (method === "HEAD") {
-    await response.body?.cancel();
-    return new Response(null, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
+  const finish = (response: Response): Response | Promise<Response> => {
+    if (method !== "HEAD") return response;
+    const canceled = response.body?.cancel();
+    const head = markOwnedResponse(
+      new Response(null, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      }),
+      event,
+    );
+    return canceled === undefined ? head : canceled.then(() => head);
+  };
+  const middlewares = module.middleware;
+  if (middlewares === undefined || middlewares.length === 0) {
+    const raw = handler(event);
+    return raw instanceof Promise
+      ? raw.then((result) => finish(toResponse(result, event)))
+      : finish(toResponse(raw, event));
   }
-  return response;
+  return runMiddleware(middlewares, event, async () =>
+    toResponse(await handler(event), event),
+  ).then(finish);
 }

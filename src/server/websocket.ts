@@ -168,15 +168,16 @@ export interface StartConnectionOptions {
 
 /** Bytes of a close reason: a control frame carries 125, and the code takes 2. */
 const REASON_LIMIT = 123;
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 /** The reason cut to {@link REASON_LIMIT} UTF-8 bytes, at a character boundary. */
 function reasonWithin(reason: string): string {
   if (reason.length * 3 <= REASON_LIMIT) return reason;
   let kept = "";
   let bytes = 0;
-  const encoder = new TextEncoder();
   for (const character of reason) {
-    const size = encoder.encode(character).byteLength;
+    const size = TEXT_ENCODER.encode(character).byteLength;
     if (bytes + size > REASON_LIMIT) break;
     kept += character;
     bytes += size;
@@ -206,7 +207,6 @@ export function startConnection(
   const { handlers, event, limits, sink, report } = options;
   const raw = "write" in sink ? sink : undefined;
   const native = "write" in sink ? undefined : sink;
-  const encoder = new TextEncoder();
   const reader =
     raw === undefined
       ? undefined
@@ -226,6 +226,21 @@ export function startConnection(
     clearTimeout(pongTimer);
     pongTimer = undefined;
   };
+  /** Enforces the buffered-bytes ceiling on any outgoing frame (data, ping, pong) so a slow peer cannot grow memory unboundedly. */
+  const withinBackpressure = (byteLength: number): boolean => {
+    if (sink.buffered !== undefined && sink.buffered() + byteLength > maxBuffered) {
+      finish(CLOSE.TRY_AGAIN_LATER, "slow consumer");
+      sink.destroy?.();
+      notifyClose();
+      return false;
+    }
+    return true;
+  };
+  const writeRawFrame = (frame: Uint8Array): boolean => {
+    if (raw === undefined || !withinBackpressure(frame.byteLength)) return false;
+    raw.write(frame);
+    return true;
+  };
 
   const connection: WebSocketConnection = {
     data: options.data,
@@ -235,18 +250,13 @@ export function startConnection(
     },
     send(message) {
       if (state !== "open") return false;
-      const payload = typeof message === "string" ? encoder.encode(message) : message;
+      const payload = typeof message === "string" ? TEXT_ENCODER.encode(message) : message;
       const frame =
         raw === undefined
           ? payload
           : encodeFrame(typeof message === "string" ? "text" : "binary", payload);
       // A peer that stopped reading makes every frame wait in memory: past the bound it is dropped, not served.
-      if (sink.buffered !== undefined && sink.buffered() + frame.byteLength > maxBuffered) {
-        finish(CLOSE.TRY_AGAIN_LATER, "slow consumer");
-        sink.destroy?.();
-        notifyClose();
-        return false;
-      }
+      if (!withinBackpressure(frame.byteLength)) return false;
       if (raw !== undefined) raw.write(frame);
       else if (native?.send(message) === false) {
         finish(CLOSE.ABNORMAL, "");
@@ -354,8 +364,9 @@ export function startConnection(
 
   const pingTick = (): void => {
     if (state !== "open" || pongTimer !== undefined) return;
-    if (raw !== undefined) raw.write(encodeFrame("ping", new Uint8Array(0)));
-    else native?.ping?.();
+    if (raw !== undefined) {
+      if (!writeRawFrame(encodeFrame("ping", new Uint8Array(0)))) return;
+    } else native?.ping?.();
     if (state !== "open") return;
     pongTimer = setTimeout(() => {
       finish(CLOSE.ABNORMAL, "");
@@ -391,7 +402,7 @@ export function startConnection(
     message(message) {
       if (state !== "open") return;
       const size =
-        typeof message === "string" ? encoder.encode(message).byteLength : message.byteLength;
+        typeof message === "string" ? TEXT_ENCODER.encode(message).byteLength : message.byteLength;
       if (size > limits.maxMessageBytes) {
         protocolFailure(new WebSocketProtocolError(CLOSE.TOO_BIG, "message too large"));
         return;
@@ -432,11 +443,12 @@ export function startConnection(
           return;
         }
         if (!admit()) return;
-        if (frame.kind === "ping") raw?.write(encodeFrame("pong", frame.data));
-        else if (frame.kind === "pong") {
+        if (frame.kind === "ping") {
+          if (!writeRawFrame(encodeFrame("pong", frame.data))) return;
+        } else if (frame.kind === "pong") {
           clearPong();
         } else {
-          const message = frame.kind === "text" ? new TextDecoder().decode(frame.data) : frame.data;
+          const message = frame.kind === "text" ? TEXT_DECODER.decode(frame.data) : frame.data;
           deliver(message);
         }
       }

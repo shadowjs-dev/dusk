@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0
+
+### Changed
+
+- Server request pipeline: synchronous API dispatch fast path, request-owned in-place header finalization (never mutating shared/cached `Response` instances), lazy `EventState` fields (`id`, `cookies`, `responseHeaders`, `locals`, `document`, `signal`), precomputed security headers, cached production API modules, frozen route matcher reuse on SSR pages, lazy static-gate loading, and hoisted stateless `TextEncoder`/`TextDecoder` instances.
+- Isolated `owned-response` and symbol-keyed failure mappers so standalone `json`, `text`, `html`, `apiHandler`, and `apiRoutes` keep tight tree-shaking boundaries.
+
+### Fixed
+
+- WebSocket `pong` responses enforce send backpressure so slow or stalled clients cannot queue unbounded frames.
+
 ## 1.2.0
 
 ### Changed

@@ -18,6 +18,7 @@ import {
 } from "@shadow-js/web/server";
 import { bindSubmissions, createSubmissionStore } from "../client/submissions";
 import { isHttpError } from "../internal/http-error";
+import { markOwnedResponse } from "../internal/owned-response";
 import { redirectStatus } from "../internal/redirect";
 import type * as MetadataServer from "../metadata/server";
 import type { GlobalErrorModule, GlobalErrorProps } from "../shared/global-error";
@@ -272,6 +273,7 @@ type RenderMode = "full" | "data-only" | "shell";
  * fully, because its answer is the not-found page.
  */
 function renderModeOf(rt: PageRuntime, event: EventState): RenderMode {
+  if (rt.hasCustomSsr === false) return "full";
   let mode: RenderMode = "full";
   for (const match of rt.pageMatcher.match(event.url.pathname, visibilityOf(event))) {
     const ssr = rt.specs.get(match.id)?.ssr;
@@ -317,7 +319,10 @@ export async function renderShellPage(rt: PageRuntime, event: EventState): Promi
   const headers = htmlHeaders(buildLinkHeader(found.entry, found.stylesheets, found.preloads));
   headOut.applyHeaders(headers);
   headers.set("content-length", String(encoder.encode(body).byteLength));
-  return new Response(event.method === "HEAD" ? null : body, { status: 200, headers });
+  return markOwnedResponse(
+    new Response(event.method === "HEAD" ? null : body, { status: 200, headers }),
+    event,
+  );
 }
 
 /**
@@ -572,7 +577,7 @@ export async function renderPage(rt: PageRuntime, event: EventState): Promise<Re
         },
       );
       transferred = true;
-      return new Response(body, { status, headers });
+      return markOwnedResponse(new Response(body, { status, headers }), event);
     }
 
     let rendered: { readonly html: string; readonly data: Record<string, unknown> };
@@ -609,7 +614,7 @@ export async function renderPage(rt: PageRuntime, event: EventState): Promise<Re
     const { prefix, suffix } = shellFor(head.html(), portals.html());
     const html = prefix + rendered.html + dataBlock(config.renderId, rendered.data) + suffix;
     headers.set("content-length", String(encoder.encode(html).byteLength));
-    return new Response(isHead ? null : html, { status, headers });
+    return markOwnedResponse(new Response(isHead ? null : html, { status, headers }), event);
   } finally {
     if (!transferred) dispose();
   }

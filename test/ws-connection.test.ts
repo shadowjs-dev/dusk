@@ -251,6 +251,49 @@ describe("WebSocket connection: messages", () => {
     expect(seen).toEqual([]);
     expect(rec.frames()[0]).toMatchObject({ kind: "close", code: 1011 });
   });
+
+  it("[WS-PONG-BACKPRESSURE] incoming ping frames respect maxBufferedBytes and drop slow consumers with 1013", () => {
+    let buffered = 0;
+    let destroyed = false;
+    let closedCode: number | undefined;
+    const rawWrites: Uint8Array[] = [];
+    const input = startWebSocket({
+      handlers: {
+        close(_ws, code) {
+          closedCode = code;
+        },
+      },
+      event: EVENT,
+      limits: { ...LIMITS, maxBufferedBytes: 32 },
+      sink: {
+        write(frame) {
+          rawWrites.push(frame);
+          buffered += frame.byteLength;
+        },
+        buffered() {
+          return buffered;
+        },
+        destroy() {
+          destroyed = true;
+        },
+        end() {
+          // Unused in backpressure test.
+        },
+      },
+      report(error) {
+        reported.push(error);
+      },
+      data: {},
+    });
+    // First ping fits within 32-byte buffer; second overflows maxBufferedBytes and destroys the slow peer.
+    input.push(fromClient("ping", new Uint8Array(20)));
+    expect(destroyed).toBe(false);
+    expect(rawWrites).toHaveLength(1);
+    input.push(fromClient("ping", new Uint8Array(20)));
+    expect(destroyed).toBe(true);
+    expect(closedCode).toBe(1013);
+    expect(rawWrites).toHaveLength(1);
+  });
 });
 
 /** A binary client frame (opcode 2), masked. */

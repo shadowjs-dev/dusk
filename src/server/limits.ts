@@ -81,7 +81,7 @@ export interface FramingProblem {
 
 const DIGITS = /^\d{1,16}$/;
 /** The `Content-Encoding` values a request body may carry: none, identity, gzip and deflate (decoded, see `boundRequest`). */
-const CODINGS: ReadonlySet<string> = new Set(["", "identity", "gzip", "deflate"]);
+const CODINGS: ReadonlySet<string> = /* @__PURE__ */ new Set(["", "identity", "gzip", "deflate"]);
 
 /**
  * Checks the headers that frame the body. It rejects what request smuggling relies on: a
@@ -107,8 +107,11 @@ export function checkFraming(headers: Headers, maxBodyBytes: number): FramingPro
     return { status: 400, message: "Unsupported Transfer-Encoding" };
   }
   // A body coded with anything but gzip or deflate (br, zstd, a list of codings) cannot be decoded here: 415.
-  const coding = (headers.get("content-encoding") ?? "").trim().toLowerCase();
-  if (!CODINGS.has(coding)) return { status: 415, message: "Unsupported Content-Encoding" };
+  const rawCoding = headers.get("content-encoding");
+  if (rawCoding !== null) {
+    const coding = rawCoding.trim().toLowerCase();
+    if (!CODINGS.has(coding)) return { status: 415, message: "Unsupported Content-Encoding" };
+  }
   if (length !== null) {
     if (!DIGITS.test(length)) return { status: 400, message: "Invalid Content-Length" };
     if (Number(length) > maxBodyBytes) return { status: 413, message: "Payload Too Large" };
@@ -147,8 +150,8 @@ export function limitBody(request: Request, maxBodyBytes: number, signal: AbortS
  */
 export function boundRequest(request: Request, cap: BodyCap, signal: AbortSignal): Request {
   const carried = followed(signal);
-  const coding = decodingOf(request.headers);
   const original = request.body;
+  const coding = original === null ? undefined : decodingOf(request.headers);
   const copy =
     original === null
       ? sameHeaders(new Request(request, { signal: carried }), request)
@@ -163,11 +166,13 @@ export function boundRequest(request: Request, cap: BodyCap, signal: AbortSignal
           } as RequestInit),
           request,
         );
-  if (coding !== undefined && original !== null) {
-    copy.headers.delete("content-encoding");
-    copy.headers.delete("content-length");
+  if (original !== null) {
+    if (coding !== undefined) {
+      copy.headers.delete("content-encoding");
+      copy.headers.delete("content-length");
+    }
+    capOf.set(copy, cap);
   }
-  capOf.set(copy, cap);
   if (__DEV__ && cap.dev === true) guardReads(copy);
   return copy;
 }
@@ -187,7 +192,9 @@ function followed(source: AbortSignal): AbortSignal {
 
 /** The codings a body is decoded with, or `undefined` for an identity body. */
 function decodingOf(headers: Headers): "gzip" | "deflate" | undefined {
-  const coding = (headers.get("content-encoding") ?? "").trim().toLowerCase();
+  const raw = headers.get("content-encoding");
+  if (raw === null) return undefined;
+  const coding = raw.trim().toLowerCase();
   if (coding === "gzip" || coding === "deflate") return coding;
   return undefined;
 }
@@ -234,6 +241,9 @@ function decodedBody(
   });
 }
 
+/** Cached per runtime (lazily on first request, zero import-time side effects): true on Node/Edge. */
+let preservesForbiddenHeaders: boolean | undefined;
+
 /**
  * Makes sure a copied request carries every header of the original. Server runtimes copy them all;
  * a browser-like `Request` (happy-dom, used when DOM tests drive a handler) drops the ones a browser
@@ -241,6 +251,10 @@ function decodedBody(
  * a request that had passed the network. Nothing is added that the original did not have.
  */
 function sameHeaders(copy: Request, original: Request): Request {
+  preservesForbiddenHeaders ??= new Request("http://a.invalid", {
+    headers: { origin: "http://b.invalid" },
+  }).headers.has("origin");
+  if (preservesForbiddenHeaders) return copy;
   for (const [name, value] of original.headers) {
     if (copy.headers.get(name) !== value) copy.headers.set(name, value);
   }
@@ -307,7 +321,7 @@ const BUFFERING_READERS = ["text", "json", "formData", "arrayBuffer", "blob"] as
 type BodyReadNotice = (reader: string) => void;
 
 /** Requests the development watch armed, keyed by the request object itself. */
-const watchedRequests = new WeakMap<Request, BodyReadNotice>();
+const watchedRequests = /* @__PURE__ */ new WeakMap<Request, BodyReadNotice>();
 
 /** Options of {@link createLargeBodyWatch}. */
 interface LargeBodyWatchOptions {
@@ -332,7 +346,8 @@ interface LargeBodyWatchOptions {
 export function createLargeBodyWatch(
   options: LargeBodyWatchOptions,
 ): (request: Request, routeKey: string, label: string) => void {
-  if (!options.dev || !(options.maxBodyBytes > LARGE_BODY_BYTES)) return () => undefined;
+  if (!__DEV__ || !options.dev || !(options.maxBodyBytes > LARGE_BODY_BYTES))
+    return () => undefined;
   const warned = new Set<string>();
   const limit = options.maxBodyBytes / (1024 * 1024);
   const limitText = `${Number.isInteger(limit) ? limit : limit.toFixed(1)} MiB`;
@@ -376,13 +391,14 @@ export function createLargeBodyWatch(
  * @internal
  */
 export function noteBodyRead(request: Request, reader: string): void {
+  if (!__DEV__) return;
   watchedRequests.get(request)?.(reader);
 }
 
 /** The bytes of each request body read through {@link readBodyBytes}: a second reader gets the same bytes. */
-const readBytesCache = new WeakMap<Request, Promise<Uint8Array<ArrayBuffer>>>();
+const readBytesCache = /* @__PURE__ */ new WeakMap<Request, Promise<Uint8Array<ArrayBuffer>>>();
 /** The cap of each bounded request (see {@link boundRequest}). */
-const capOf = new WeakMap<Request, BodyCap>();
+const capOf = /* @__PURE__ */ new WeakMap<Request, BodyCap>();
 
 /**
  * The cap of a request the handler bounded, or `undefined` for a request built by hand.
@@ -461,7 +477,7 @@ async function readAllBytes(request: Request, maxBytes: number): Promise<Uint8Ar
 }
 
 /** The `charset` labels a text body may name, mapped to the `TextDecoder` label that decodes them. */
-const CHARSETS: ReadonlyMap<string, string> = new Map([
+const CHARSETS: ReadonlyMap<string, string> = /* @__PURE__ */ new Map([
   ["utf-8", "utf-8"],
   ["utf8", "utf-8"],
   ["utf-16le", "utf-16le"],

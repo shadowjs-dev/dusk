@@ -1,4 +1,5 @@
 import { randomNonce } from "../internal/encoding";
+import { assertKnownOptions } from "../internal/known-options";
 import { warnToConsole } from "../server/config";
 import { runWithEvent } from "../server/context";
 import { EventState, visibilityOf } from "../server/event";
@@ -16,6 +17,12 @@ import {
 import { hasPageMiddleware } from "../server/route-middleware";
 import type { RequestEvent } from "../server/types";
 import { NO_ROUTING } from "../shared/routing-empty";
+
+const CACHE_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ new Set(
+  "store maxEntries maxEntryBytes maxInFlight maxWaiters renderTimeoutMs backoffBaseMs backoffMaxMs now kv etag".split(
+    " ",
+  ),
+);
 
 /**
  * The `isr()` feature: incremental static regeneration. A page that exports `revalidate` (or a route rule
@@ -37,6 +44,7 @@ export function isr(): DuskFeature {
     name: "isr",
     install(host): void {
       const { options, config, runtime } = host;
+      assertKnownOptions("createHandler({ cache })", options.cache, CACHE_OPTIONS);
       const pages = host.capabilities.pages;
       if (pages === undefined) throw missingFeature("pages", "isr()");
       validateRouteCache(pages.runtime.specs);

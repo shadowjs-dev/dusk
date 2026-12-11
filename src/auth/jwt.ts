@@ -139,11 +139,13 @@ const decodeSegment = (segment: string, what: string): Uint8Array<ArrayBuffer> =
   return bytes;
 };
 
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
 const decodeObject = (segment: string, what: string): Record<string, unknown> => {
   const bytes = decodeSegment(segment, what);
   let value: unknown;
   try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    value = JSON.parse(FATAL_UTF8_DECODER.decode(bytes));
   } catch (error) {
     throw invalid(`The ${what} of the token is not JSON.`, error);
   }

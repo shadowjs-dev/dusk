@@ -37,6 +37,8 @@ export interface IslandsHandle {
   dispose(): void;
 }
 
+const INTERACTION_EVENTS = ["pointerdown", "focusin", "keydown"] as const;
+
 /** The props attribute, read back: plain data written by `islandAttributes`. A bad value goes to `report`. */
 function readProps(
   text: string | null,
@@ -112,19 +114,13 @@ export function hydrateIslands(options: HydrateIslandsOptions): IslandsHandle {
           );
         if (disposed) return;
         // `only` islands have no server markup: they are rendered, not hydrated.
-        if (strategy !== "only") {
-          // The server's markup is the island's first render: the component claims it (no second copy of the page).
-          disposers.push(hydrate(() => component(props), element));
-        } else {
-          element.replaceChildren();
-          disposers.push(render(() => component(props), element));
-        }
+        if (strategy === "only") element.replaceChildren();
+        disposers.push((strategy === "only" ? render : hydrate)(() => component(props), element));
         hydrated += 1;
       } catch (error) {
         report(error);
       }
     };
-    const media = element.getAttribute("data-media");
     if (strategy === "visible" && typeof IntersectionObserver !== "undefined") {
       const observer = new IntersectionObserver((entries) => {
         if (entries.some((entry) => entry.isIntersecting)) once();
@@ -138,13 +134,17 @@ export function hydrateIslands(options: HydrateIslandsOptions): IslandsHandle {
       const handle = idle ? requestIdleCallback(once) : setTimeout(once, 1);
       stop = () => (idle ? cancelIdleCallback(handle as number) : clearTimeout(handle));
     } else if (strategy === "interaction") {
-      const events = ["pointerdown", "focusin", "keydown"] as const;
-      for (const type of events) element.addEventListener(type, once, { passive: true });
+      for (const type of INTERACTION_EVENTS)
+        element.addEventListener(type, once, { passive: true });
       stop = () => {
-        for (const type of events) element.removeEventListener(type, once);
+        for (const type of INTERACTION_EVENTS) element.removeEventListener(type, once);
       };
-    } else if (strategy === "media" && media !== null && typeof matchMedia === "function") {
-      const query = matchMedia(media);
+    } else if (
+      strategy === "media" &&
+      typeof matchMedia === "function" &&
+      element.getAttribute("data-media") !== null
+    ) {
+      const query = matchMedia(element.getAttribute("data-media") as string);
       const check = (): void => {
         if (query.matches) once();
       };

@@ -44,13 +44,13 @@ export async function writeFlash(
 ): Promise<void> {
   const merged: FlashPayload = { ...written.get(event.cookies), ...patch };
   written.set(event.cookies, merged);
-  let text = base64UrlEncode(new TextEncoder().encode(serialize(merged)));
+  let text = base64UrlEncode(TEXT_ENCODER.encode(serialize(merged)));
   if (text.length > FLASH_MAX_CHARS) {
     const submission = merged.submission;
     const status: FlashPayload = {
       ...(submission === undefined ? {} : { submission: summary(submission) }),
     };
-    text = base64UrlEncode(new TextEncoder().encode(serialize(status)));
+    text = base64UrlEncode(TEXT_ENCODER.encode(serialize(status)));
   }
   await event.cookies.setSigned(FLASH_COOKIE, text, FLASH_OPTIONS);
 }
@@ -66,6 +66,9 @@ function summary(submission: WireSubmission): WireSubmission {
   };
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
 /**
  * Reads the flash of the request and clears its cookie. A forged, tampered or malformed cookie reads as
  * no flash. Called when a page renders.
@@ -76,9 +79,14 @@ function summary(submission: WireSubmission): WireSubmission {
  * @internal
  */
 export async function takeFlash(
-  event: Pick<RequestEvent, "cookies">,
+  event: Pick<RequestEvent, "cookies"> & { readonly request?: Request },
   report: (error: unknown) => void,
 ): Promise<FlashPayload | undefined> {
+  // Skip parsing the cookie jar when the raw Cookie header is absent or does not mention the flash cookie.
+  if (event.request !== undefined) {
+    const header = event.request.headers.get("cookie");
+    if (header === null || !header.includes(FLASH_COOKIE)) return undefined;
+  }
   if (event.cookies.get(FLASH_COOKIE) === undefined) return undefined;
   let value: string | undefined;
   try {
@@ -92,7 +100,7 @@ export async function takeFlash(
   if (bytes === undefined) return undefined;
   let decoded: unknown;
   try {
-    decoded = deserialize(new TextDecoder().decode(bytes));
+    decoded = deserialize(TEXT_DECODER.decode(bytes));
   } catch (error) {
     // A signed value that does not decode was written by another version (or another codec): it reads as no flash. It is
     // reported, because the signature says this server wrote it.

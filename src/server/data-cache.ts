@@ -144,9 +144,11 @@ const MAX_TAGS = 16;
 const MAX_TAG_LENGTH = 256;
 const FETCH_HEADER_REFUSED = new Set(["authorization", "cookie", "proxy-authorization"]);
 
+const TEXT_ENCODER = new TextEncoder();
+
 /** SHA-256 of a text, as hex. */
 async function digestOf(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(text));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 

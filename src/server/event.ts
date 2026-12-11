@@ -11,7 +11,7 @@ import type { ContextKey, DocumentAttributes, DuskLocals, RequestEvent, RouteInf
 export interface EventInit {
   readonly request: Request;
   readonly url: URL;
-  readonly signal: AbortSignal;
+  readonly signal: AbortSignal | (() => AbortSignal);
   readonly id: string;
   readonly nonce: string | undefined;
   readonly signer: CookieSigner | undefined;
@@ -28,7 +28,7 @@ export interface EventInit {
   /** The app's `trailingSlash` policy. Default `preserve`. */
   readonly trailingSlash?: "never" | "always" | "preserve";
   /** The platform's geo (see `GeoInfo`). Default: every field undefined. */
-  readonly geo?: GeoInfo;
+  readonly geo?: GeoInfo | undefined;
 }
 
 /** `event.timing` while nothing is observed: runs the function, records nothing. */
@@ -40,15 +40,24 @@ const NO_ROUTE: RouteInfo = Object.freeze({
   params: Object.freeze({}),
 });
 
+const EMPTY_GEO: GeoInfo = Object.freeze({
+  country: undefined,
+  region: undefined,
+  city: undefined,
+  latitude: undefined,
+  longitude: undefined,
+  timezone: undefined,
+});
+
 /**
  * The request event. The framework creates one per request and sets the route once it is known.
  * @internal
  */
 export class EventState implements RequestEvent {
   /** Replaced by a rewrite (see `rewrite()`), which gives the target the headers the middleware set. */
-  request: Request;
+  declare request: Request;
   /** Changed by a rewrite (`rewrites` of the config, or `rewrite()` in middleware). */
-  url: URL;
+  declare url: URL;
   /** Set once a rewrite has moved this request; the middleware chain does not run again after it. */
   rewritten = false;
   /**
@@ -61,13 +70,13 @@ export class EventState implements RequestEvent {
    * location is this path: the browser's router sees the same one, and its routes are matched against `url` (see
    * `visiblePathOf`).
    */
-  visiblePathname: string | undefined = undefined;
+  visiblePathname: string | undefined;
   /** Set only while the navigation gate runs a target's chain (see `isNavigationCheck`). */
-  #navigationCheck = false;
+  #nc = false;
 
   /** True while the navigation gate runs the chain of a client navigation's target. */
   get isNavigationCheck(): boolean {
-    return this.#navigationCheck;
+    return this.#nc;
   }
 
   /**
@@ -79,49 +88,108 @@ export class EventState implements RequestEvent {
    */
   async asNavigationCheck<T>(target: URL, fn: () => Promise<T>): Promise<T> {
     const previousUrl = this.url;
-    const previousFlag = this.#navigationCheck;
+    const previousFlag = this.#nc;
     this.url = target;
-    this.#navigationCheck = true;
+    this.#nc = true;
     try {
       return await fn();
     } finally {
       this.url = previousUrl;
-      this.#navigationCheck = previousFlag;
+      this.#nc = previousFlag;
     }
   }
-  readonly signal: AbortSignal;
-  readonly id: string;
-  readonly nonce: string | undefined;
-  readonly cookies: RequestEvent["cookies"];
-  readonly responseHeaders: Headers = new Headers();
-  /** Request-scoped values (see {@link DuskLocals}). A null-prototype object: keys are set by middleware. */
-  readonly locals: DuskLocals = Object.create(null) as DuskLocals;
+  #sg: AbortSignal | undefined;
+  #rs: (() => AbortSignal) | undefined;
+  declare readonly nonce: string | undefined;
+  #id: string | undefined;
+  #ck: RequestEvent["cookies"] | undefined;
+  readonly #cs: CookieSigner | undefined;
+  readonly #sc: boolean;
+  #rh: Headers | undefined;
+  #lc: DuskLocals | undefined;
   /** Set once per request, after the environment is validated. */
-  env: Readonly<Record<string, unknown>>;
-  readonly platform: unknown;
-  readonly clientAddress: string | undefined;
-  readonly dev: boolean;
+  declare env: Readonly<Record<string, unknown>>;
+  declare readonly platform: unknown;
+  declare readonly clientAddress: string | undefined;
+  declare readonly dev: boolean;
   /** The app's mount path (`""` at the root). Relative URLs of metadata routes resolve against it. */
-  readonly base: string;
+  declare readonly base: string;
   /** The app's `trailingSlash` policy (see `RequestEvent`). */
-  readonly trailingSlash: "never" | "always" | "preserve";
+  declare readonly trailingSlash: "never" | "always" | "preserve";
   /** Where the visitor is, as the platform reported it (see `RequestEvent.geo`). */
-  readonly geo: GeoInfo;
-  readonly document: DocumentAttributes;
+  declare readonly geo: GeoInfo;
+  #dc: DocumentAttributes | undefined;
+  readonly #lg: string;
   /** The body limit of this request. A route that raises it (`apiHandler({ maxBodyBytes })`) sets `limit` before reading. */
-  readonly bodyCap: BodyCap;
+  declare readonly bodyCap: BodyCap;
   route: RouteInfo = NO_ROUTE;
   /** Draft mode is on for this request (set by the handler from the draft cookie). */
   draft = false;
   /** The app path the request asked for, before a rewrite (header rules match it). */
-  sourcePath: string | undefined = undefined;
+  sourcePath: string | undefined;
   /** Set when a route rule says the page ships no client code (`csr: false`). */
   noClient = false;
   /** The route's choice of entity-tag handling (see `RequestEvent.etag`); `undefined` leaves the framework's default. */
-  etagPolicy: boolean | undefined = undefined;
-  readonly #values = new Map<ContextKey<unknown>, unknown>();
+  etagPolicy: boolean | undefined;
+  #vl: Map<ContextKey<unknown>, unknown> | undefined;
   /** The observation of this request (spans, `Server-Timing`, metrics). `undefined` when none is configured. */
-  obs: Observation | undefined = undefined;
+  obs: Observation | undefined;
+
+  /** Abort signal for this request; materialized lazily when the handler supplies a factory. */
+  get signal(): AbortSignal {
+    if (this.#sg === undefined && this.#rs !== undefined) {
+      this.#sg = this.#rs();
+      this.#rs = undefined;
+    }
+    // Either `init.signal` was an AbortSignal or the factory populated `#sg` above.
+    return this.#sg as AbortSignal;
+  }
+
+  /** Unique identifier of this request; generated lazily if not supplied in `init`. */
+  get id(): string {
+    this.#id ??= crypto.randomUUID();
+    return this.#id;
+  }
+
+  /** Lazily parsed cookie jar: routes that never touch cookies pay zero parsing or Map cost. */
+  get cookies(): RequestEvent["cookies"] {
+    if (this.#ck === undefined) {
+      this.#ck = createCookieJar({
+        header: this.request.headers.get("cookie"),
+        signer: this.#cs,
+        secure: this.#sc,
+      });
+    }
+    return this.#ck;
+  }
+
+  /** True when `event.cookies` was accessed (so `finalize` only serializes cookies when needed). @internal */
+  get hasCookies(): boolean {
+    return this.#ck !== undefined;
+  }
+
+  /** Lazily created response headers: routes that return a Response directly allocate no extra Headers. */
+  get responseHeaders(): Headers {
+    this.#rh ??= new Headers();
+    return this.#rh;
+  }
+
+  /** True when `event.responseHeaders` was accessed. @internal */
+  get hasResponseHeaders(): boolean {
+    return this.#rh !== undefined;
+  }
+
+  /** Request-scoped values (see {@link DuskLocals}). Lazily allocated null-prototype object. */
+  get locals(): DuskLocals {
+    this.#lc ??= Object.create(null) as DuskLocals;
+    return this.#lc;
+  }
+
+  /** Document attributes for HTML responses; lazily allocated so API routes skip it. */
+  get document(): DocumentAttributes {
+    this.#dc ??= { lang: this.#lg, dir: undefined };
+    return this.#dc;
+  }
 
   /** `event.timing`: the observation of the request when there is one, else a stand-in that records nothing. */
   get timing(): EventTiming {
@@ -131,29 +199,20 @@ export class EventState implements RequestEvent {
   constructor(init: EventInit) {
     this.request = init.request;
     this.url = init.url;
-    this.signal = init.signal;
-    this.id = init.id;
+    if (typeof init.signal === "function") this.#rs = init.signal;
+    else this.#sg = init.signal;
+    this.#id = init.id === "" ? undefined : init.id;
     this.nonce = init.nonce;
-    this.cookies = createCookieJar({
-      header: init.request.headers.get("cookie"),
-      signer: init.signer,
-      secure: init.secureCookies,
-    });
+    this.#cs = init.signer;
+    this.#sc = init.secureCookies;
     this.env = init.env;
     this.platform = init.platform;
     this.clientAddress = init.clientAddress;
     this.dev = init.dev;
     this.base = init.base ?? "";
     this.trailingSlash = init.trailingSlash ?? "preserve";
-    this.geo = init.geo ?? {
-      country: undefined,
-      region: undefined,
-      city: undefined,
-      latitude: undefined,
-      longitude: undefined,
-      timezone: undefined,
-    };
-    this.document = { lang: init.lang, dir: undefined };
+    this.geo = init.geo ?? EMPTY_GEO;
+    this.#lg = init.lang;
     this.bodyCap = init.bodyCap ?? {
       limit: DEFAULT_LIMITS.maxBodyBytes,
       form: DEFAULT_FORM_LIMITS,
@@ -194,26 +253,30 @@ export class EventState implements RequestEvent {
    * @internal
    */
   inheritFrom(source: EventState): void {
-    Object.assign(this.locals, source.locals);
-    for (const [key, value] of source.#values) this.#values.set(key, value);
+    if (source.#lc !== undefined) Object.assign(this.locals, source.#lc);
+    if (source.#vl !== undefined) {
+      this.#vl ??= new Map();
+      for (const [key, value] of source.#vl) this.#vl.set(key, value);
+    }
   }
 
   set<T>(key: ContextKey<T>, value: T): void {
-    this.#values.set(key, value);
+    this.#vl ??= new Map();
+    this.#vl.set(key, value);
   }
 
   get<T>(key: ContextKey<T>): T {
-    if (!this.#values.has(key)) {
+    if (this.#vl === undefined || !this.#vl.has(key)) {
       throw new DuskError(
         "CONTEXT_KEY_UNSET",
         __DEV__ ? `the context key "${key.name}" was never set.` : key.name,
       );
     }
-    return this.#values.get(key) as T;
+    return this.#vl.get(key) as T;
   }
 
   tryGet<T>(key: ContextKey<T>): T | undefined {
-    return this.#values.get(key) as T | undefined;
+    return this.#vl?.get(key) as T | undefined;
   }
 }
 

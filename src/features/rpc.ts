@@ -1,6 +1,7 @@
 import type { DuskFeature } from "../server/features";
 import { handleRpc, rpcFailure } from "../server/rpc";
 import type { RpcRuntime } from "../server/runtime";
+import { resolveCacheLife } from "../shared/cache-life";
 
 /** Bounds of typed server-function streams. @since 1.0.0 */
 export interface RpcStreamsOptions {
@@ -58,7 +59,11 @@ export function rpc(options: RpcOptions = {}): DuskFeature {
     install(host): void {
       // The page routes, when the pages feature is installed (single flight refreshes them); otherwise the core runtime.
       const pages = host.capabilities.pages;
-      const runtime: RpcRuntime = pages === undefined ? host.runtime : pages.runtime;
+      const cacheLife = resolveCacheLife(host.config.cacheLife);
+      const runtime: RpcRuntime = {
+        ...(pages === undefined ? host.runtime : pages.runtime),
+        cacheLife,
+      };
       host.capabilities.rpc = {
         handle: (event, id) =>
           handleRpc(

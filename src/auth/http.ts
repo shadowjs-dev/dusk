@@ -1,5 +1,7 @@
 import { OidcError } from "./errors";
 
+const TEXT_DECODER = new TextDecoder();
+
 /** How the client talks to the identity provider. @internal */
 export interface FetchPolicy {
   readonly fetch: typeof fetch;
@@ -135,7 +137,7 @@ export async function fetchBounded(
       status: response.status,
       ok: response.ok,
       contentType: response.headers.get("content-type") ?? "",
-      text: new TextDecoder().decode(bytes),
+      text: TEXT_DECODER.decode(bytes),
     };
   } catch (error) {
     if (error instanceof OidcError) throw error;

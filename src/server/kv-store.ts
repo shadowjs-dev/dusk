@@ -130,11 +130,13 @@ export function encodeValue(value: unknown, maxBytes: number): string {
       "KVStore: the value must be JSON data (undefined, a function or a symbol has no JSON form).",
     );
   }
-  if (new TextEncoder().encode(text).byteLength > maxBytes) {
+  if (TEXT_ENCODER.encode(text).byteLength > maxBytes) {
     throw new RangeError(`KVStore: a value is limited to ${maxBytes} bytes.`);
   }
   return text;
 }
+
+const TEXT_ENCODER = new TextEncoder();
 
 /**
  * Serializes the work done for one key: operations on the same key run one after another. Only the

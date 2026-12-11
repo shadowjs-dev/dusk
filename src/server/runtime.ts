@@ -1,6 +1,7 @@
 import type { RouteDefinition, RouterFeature } from "@shadow-js/router";
 import type { RouteMatcher } from "@shadow-js/router/core";
 import type * as MetadataServer from "../metadata/server";
+import type { CacheLifeProfile } from "../shared/cache-life";
 import type { ResolvedConfig } from "./config";
 import type { ParamsGate } from "./dynamic-params";
 import type { RedirectPolicy } from "./redirect-target";
@@ -39,6 +40,8 @@ export interface RpcRuntime extends Runtime {
    * middleware of the page before its loaders.
    */
   readonly pageMatcher?: PageRuntime["pageMatcher"];
+  /** Resolved `cacheLife` profiles (presets plus configured custom profiles), computed once by `rpc()`. */
+  readonly cacheLife?: Readonly<Record<string, CacheLifeProfile>>;
 }
 
 /**
@@ -53,6 +56,8 @@ export interface PageRuntime extends Runtime {
   readonly specs: ReadonlyMap<string, RouteSpec>;
   /** Matches page paths (without the base) to tell "no such page" from "page, wrong method". */
   readonly pageMatcher: RouteMatcher;
+  /** True when at least one route overrides `ssr` (`false` or `"data-only"`). */
+  readonly hasCustomSsr?: boolean;
   /**
    * The gate of the pages that set `dynamicParams = false` (see `dynamic-params.ts`). Present only when some page sets
    * it.

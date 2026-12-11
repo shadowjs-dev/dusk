@@ -52,13 +52,11 @@ export function defaultCspDirectives(): Record<string, readonly string[] | true>
 }
 
 const DIRECTIVE_NAME = /^[a-z][a-z0-9-]*$/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control chars prevents header/directive smuggling
+const FORBIDDEN_SOURCE = /[;,\x00-\x20\x7f]/;
 /** True when a source could end a directive or a policy, or start a new header line. */
 function isForbiddenSource(source: string): boolean {
-  for (const char of source) {
-    const code = char.charCodeAt(0);
-    if (char === ";" || char === "," || code <= 0x20 || code === 0x7f) return true;
-  }
-  return false;
+  return FORBIDDEN_SOURCE.test(source);
 }
 
 /**

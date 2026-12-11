@@ -189,10 +189,19 @@ export function pages(options: PagesOptions = {}): DuskFeature {
           `pages(): ${metadataOwner === undefined ? "the global error" : `route "${metadataOwner.id}"`} exports metadata, which needs the metadata engine; pass pages({ metadata: () => import("@shadow-js/dusk/features/metadata") })`,
         );
       }
+      // Freeze the wrapped routes list so per-request `createRouter` reuses the compiled RouteMatcher.
+      const frozenRoutes = Object.freeze(wrapped.routes);
+      let hasCustomSsr = false;
+      for (const spec of wrapped.specs.values()) {
+        if (spec.ssr !== undefined) {
+          hasCustomSsr = true;
+          break;
+        }
+      }
       // Surfaces duplicate ids and ambiguous paths now, not on the first request.
       const caseSensitive = config.manifest.caseSensitive === true;
       createRouter({
-        routes: wrapped.routes,
+        routes: frozenRoutes,
         features: serverFeatures,
         history: createMemoryHistory({ initialEntries: ["/"] }),
         base: config.base,
@@ -206,9 +215,10 @@ export function pages(options: PagesOptions = {}): DuskFeature {
       });
       const pageRuntime: PageRuntime = {
         ...runtime,
-        pageRoutes: wrapped.routes,
+        pageRoutes: frozenRoutes,
         specs: wrapped.specs,
         pageMatcher,
+        hasCustomSsr,
         routerFeatures: serverFeatures,
         ...(gateOf === undefined ? {} : { paramsGate: gateOf }),
         ...(needsMetadata && options.metadata !== undefined ? { metadata: options.metadata } : {}),
@@ -228,7 +238,9 @@ export function pages(options: PagesOptions = {}): DuskFeature {
       const respond = async (event: EventState): Promise<Response> => {
         const method = event.method;
         if (method === "GET" || method === "HEAD") {
-          return withPageMiddleware(event, () => renderPage(pageRuntime, event));
+          return config.manifest.middleware === undefined
+            ? renderPage(pageRuntime, event)
+            : withPageMiddleware(event, () => renderPage(pageRuntime, event));
         }
         const appPath = pageMatcher.stripBase(event.url.pathname);
         const matches =

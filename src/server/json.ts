@@ -1,8 +1,41 @@
 import { HttpError } from "../internal/http-error";
+import { markOwnedResponse } from "../internal/owned-response";
 import { noteBodyRead, readText } from "./limits";
 
 /** Limits of the JSON helpers. @since 1.0.0 */
 export const JSON_LIMITS: Readonly<{ maxDepth: number }> = Object.freeze({ maxDepth: 64 });
+
+const JSON_TYPE = "application/json; charset=utf-8";
+const TEXT_TYPE = "text/plain; charset=utf-8";
+const HTML_TYPE = "text/html; charset=utf-8";
+const JSON_HEADERS: Readonly<Record<string, string>> = /* @__PURE__ */ Object.freeze({
+  "content-type": JSON_TYPE,
+  "x-content-type-options": "nosniff",
+});
+const TEXT_HEADERS: Readonly<Record<string, string>> = /* @__PURE__ */ Object.freeze({
+  "content-type": TEXT_TYPE,
+  "x-content-type-options": "nosniff",
+});
+const HTML_HEADERS: Readonly<Record<string, string>> = /* @__PURE__ */ Object.freeze({
+  "content-type": HTML_TYPE,
+});
+
+function buildResponse(
+  body: string,
+  type: string,
+  defaults: Readonly<Record<string, string>>,
+  nosniff: boolean,
+  init: ResponseInit | undefined,
+): Response {
+  if (init === undefined) return markOwnedResponse(new Response(body, { headers: defaults }));
+  if (init.headers === undefined) {
+    return markOwnedResponse(new Response(body, { ...init, headers: defaults }));
+  }
+  const headers = new Headers(init.headers);
+  if (!headers.has("content-type")) headers.set("content-type", type);
+  if (nosniff) headers.set("x-content-type-options", "nosniff");
+  return markOwnedResponse(new Response(body, { ...init, headers }));
+}
 
 /**
  * A JSON response. The body is serialized with `JSON.stringify`; `Content-Type` is
@@ -16,13 +49,12 @@ export const JSON_LIMITS: Readonly<{ maxDepth: number }> = Object.freeze({ maxDe
  * export const GET = () => json({ ok: true }, { status: 200 });
  * @since 1.0.0
  */
-export function json(data: unknown, init: ResponseInit = {}): Response {
+export function json(data: unknown, init?: ResponseInit): Response {
   const body = JSON.stringify(data);
-  if (body === undefined) throw new TypeError("json(): the value has no JSON form.");
-  const headers = new Headers(init.headers);
-  if (!headers.has("content-type")) headers.set("content-type", "application/json; charset=utf-8");
-  headers.set("x-content-type-options", "nosniff");
-  return new Response(body, { ...init, headers });
+  if (body === undefined) {
+    throw new TypeError(__DEV__ ? "json(): the value has no JSON form." : "DUSK_JSON");
+  }
+  return buildResponse(body, JSON_TYPE, JSON_HEADERS, true, init);
 }
 
 /**
@@ -35,11 +67,8 @@ export function json(data: unknown, init: ResponseInit = {}): Response {
  * export const GET = () => text("pong");
  * @since 1.0.0
  */
-export function text(body: string, init: ResponseInit = {}): Response {
-  const headers = new Headers(init.headers);
-  if (!headers.has("content-type")) headers.set("content-type", "text/plain; charset=utf-8");
-  headers.set("x-content-type-options", "nosniff");
-  return new Response(body, { ...init, headers });
+export function text(body: string, init?: ResponseInit): Response {
+  return buildResponse(body, TEXT_TYPE, TEXT_HEADERS, true, init);
 }
 
 /**
@@ -52,10 +81,8 @@ export function text(body: string, init: ResponseInit = {}): Response {
  * export const GET = () => html("<h1>Hello</h1>");
  * @since 1.0.0
  */
-export function html(body: string, init: ResponseInit = {}): Response {
-  const headers = new Headers(init.headers);
-  if (!headers.has("content-type")) headers.set("content-type", "text/html; charset=utf-8");
-  return new Response(body, { ...init, headers });
+export function html(body: string, init?: ResponseInit): Response {
+  return buildResponse(body, HTML_TYPE, HTML_HEADERS, false, init);
 }
 
 /** Keys that reach the prototype chain when a parsed object is merged or assigned carelessly. */

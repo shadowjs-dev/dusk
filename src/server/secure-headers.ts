@@ -20,11 +20,7 @@ export function secureHeaderEntries(
   secure: boolean,
 ): Array<readonly [string, string]> {
   const entries: Array<readonly [string, string]> = [];
-  const add = (
-    name: string,
-    value: false | string | undefined,
-    fallback: string | undefined,
-  ): void => {
+  const add = (name: string, value: false | string | undefined, fallback?: string): void => {
     const effective = value === undefined ? fallback : value;
     if (effective !== undefined && effective !== false) entries.push([name, effective]);
   };
@@ -32,8 +28,8 @@ export function secureHeaderEntries(
   add("referrer-policy", options?.referrerPolicy, "strict-origin-when-cross-origin");
   add("permissions-policy", options?.permissionsPolicy, DEFAULT_PERMISSIONS_POLICY);
   add("x-frame-options", options?.frameOptions, "SAMEORIGIN");
-  add("cross-origin-opener-policy", options?.crossOriginOpenerPolicy, undefined);
-  add("cross-origin-resource-policy", options?.crossOriginResourcePolicy, undefined);
+  add("cross-origin-opener-policy", options?.crossOriginOpenerPolicy);
+  add("cross-origin-resource-policy", options?.crossOriginResourcePolicy);
   const hsts = options?.hsts;
   if (hsts !== undefined && hsts !== false && secure) {
     if (!Number.isInteger(hsts.maxAge) || hsts.maxAge < 0) {

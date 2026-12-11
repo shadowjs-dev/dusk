@@ -1,6 +1,7 @@
 import { adoptDataCache, createDataCache } from "../server/data-cache";
 import type { DuskFeature } from "../server/features";
 import { createMemoryKVStore } from "../server/kv-store";
+import { resolveCacheLife } from "../shared/cache-life";
 import { markProcessLocalStore } from "../shared/worker-info";
 
 /**
@@ -24,7 +25,7 @@ export function dataCache(): DuskFeature {
       if (options.cache?.kv === undefined) markProcessLocalStore("data cache");
       const cache = createDataCache({
         kv: options.cache?.kv ?? createMemoryKVStore({ maxEntries: 10_000 }),
-        profiles: config.cacheLife,
+        profiles: resolveCacheLife(config.cacheLife),
         report: (error) => runtime.report(error, "cache", undefined),
       });
       host.capabilities.dataCache = {

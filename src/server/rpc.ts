@@ -5,6 +5,7 @@ import { HttpError } from "../internal/http-error";
 import { isRedirect, redirectStatus } from "../internal/redirect";
 import { hasControl } from "../internal/text";
 import type { FlashPayload, WireError } from "../shared/action";
+import { resolveCacheLife } from "../shared/cache-life";
 import { RPC_BATCH_ID, RPC_LOCATION_HEADER } from "../shared/wire";
 import { cacheControlHeader, resolveCacheControl } from "./cache-control";
 import { runWithEvent } from "./context";
@@ -30,6 +31,7 @@ export const RPC_HEADER = "x-dusk-fn";
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 /** Longest location the single-flight header may carry, in characters. */
 const LOCATION_LIMIT = 2048;
 
@@ -110,7 +112,7 @@ async function readInput(rt: RpcRuntime, event: EventState): Promise<unknown> {
     }
     const bytes = base64UrlDecode(payload);
     if (bytes === undefined) throw new HttpError(400, "Malformed request");
-    text = new TextDecoder().decode(bytes);
+    text = decoder.decode(bytes);
   } else {
     text = await event.request.text();
   }
@@ -429,7 +431,11 @@ export async function handleRpc(
     });
     // The function may name its cache-control (`serverFn({ cacheControl })`); errors below stay no-store.
     const control = cacheControlHeader(
-      resolveCacheControl(definition.cacheControl, definition.method, rt.config.cacheLife),
+      resolveCacheControl(
+        definition.cacheControl,
+        definition.method,
+        rt.cacheLife ?? resolveCacheLife(rt.config.cacheLife),
+      ),
       event.request,
     );
     headers.set("cache-control", control.value);

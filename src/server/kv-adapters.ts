@@ -30,9 +30,11 @@ export interface KvCacheStoreOptions {
   readonly now?: () => number;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
 /** SHA-256 of a text, as hex. */
 async function digestHex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(text));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 

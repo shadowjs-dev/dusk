@@ -166,12 +166,15 @@ export interface RpcCapability {
 /** The API routes feature. @internal */
 export interface ApiRoutesCapability {
   /** Matches an API route path (without the base). A private route answers only with `"all"` (a rewrite target). */
-  match(pathname: string, visibility?: RouteVisibility): Promise<ApiHit | undefined>;
+  match(
+    pathname: string,
+    visibility?: RouteVisibility,
+  ): ApiHit | undefined | Promise<ApiHit | undefined>;
   /**
    * Runs the method handler of a matched module for the request. `extra` are the methods of the other routes on the
    * same path, which the `Allow` list of a refusal or an OPTIONS answer includes.
    */
-  dispatch(event: EventState, hit: ApiHit, extra?: readonly string[]): Promise<Response>;
+  dispatch(event: EventState, hit: ApiHit, extra?: readonly string[]): Response | Promise<Response>;
 }
 
 /** The stream routes feature (SSE and WebSocket). @internal */
@@ -218,7 +221,7 @@ export interface Capabilities {
 }
 
 /** The feature names a `features` list may hold. */
-const KNOWN: ReadonlySet<string> = new Set(FEATURE_ORDER);
+const KNOWN: ReadonlySet<string> = /* @__PURE__ */ new Set(FEATURE_ORDER);
 
 /**
  * Checks a `features` list and sorts it into {@link FEATURE_ORDER}: each entry is a feature object, a name

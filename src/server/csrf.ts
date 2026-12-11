@@ -30,7 +30,11 @@ export interface CsrfContext {
   readonly allowMissingOrigin: boolean;
 }
 
-const SAFE_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
+const SAFE_METHODS: ReadonlySet<string> = /* @__PURE__ */ new Set(["GET", "HEAD", "OPTIONS"]);
+
+function decide(ok: boolean, reason: CsrfReason): CsrfDecision {
+  return { ok, reason };
+}
 
 /**
  * Normalizes origins to `scheme://host[:port]` form.
@@ -47,7 +51,11 @@ export function normalizeOrigins(origins: readonly string[]): Set<string> {
   for (const entry of origins) {
     const url = URL.canParse(entry) ? new URL(entry) : undefined;
     if (url === undefined || (url.protocol !== "http:" && url.protocol !== "https:")) {
-      throw new TypeError(`trusted origin ${JSON.stringify(entry)} is not an http(s) origin.`);
+      throw new TypeError(
+        __DEV__
+          ? `trusted origin ${JSON.stringify(entry)} is not an http(s) origin.`
+          : "DUSK_ORIGIN",
+      );
     }
     result.add(url.origin);
   }
@@ -75,36 +83,37 @@ function originOf(value: string): string | undefined {
  * @since 1.0.0
  */
 export function checkCsrf(request: Request, context: CsrfContext): CsrfDecision {
-  if (SAFE_METHODS.has(request.method)) return { ok: true, reason: "safe-method" };
+  if (SAFE_METHODS.has(request.method)) return decide(true, "safe-method");
   const allowed = (origin: string): boolean =>
     origin === context.origin || context.trustedOrigins.has(origin);
   const site = request.headers.get("sec-fetch-site");
   const origin = request.headers.get("origin");
-  if (site === "same-origin") return { ok: true, reason: "same-origin" };
+  if (site === "same-origin") return decide(true, "same-origin");
   if (site !== null) {
     const claimed = origin === null ? undefined : originOf(origin);
     if (claimed !== undefined && context.trustedOrigins.has(claimed)) {
-      return { ok: true, reason: "trusted-origin" };
+      return decide(true, "trusted-origin");
     }
-    if (site === "same-site") return { ok: false, reason: "same-site" };
-    if (site === "none") return { ok: false, reason: "user-initiated-unsafe" };
-    return { ok: false, reason: "cross-site" };
+    return decide(
+      false,
+      site === "same-site" ? "same-site" : site === "none" ? "user-initiated-unsafe" : "cross-site",
+    );
   }
   if (origin !== null) {
-    if (origin === "null") return { ok: false, reason: "origin-null" };
+    if (origin === "null") return decide(false, "origin-null");
     const claimed = originOf(origin);
     return claimed !== undefined && allowed(claimed)
-      ? { ok: true, reason: "origin-match" }
-      : { ok: false, reason: "origin-mismatch" };
+      ? decide(true, "origin-match")
+      : decide(false, "origin-mismatch");
   }
   const referer = request.headers.get("referer");
   if (referer !== null) {
     const claimed = originOf(referer);
     return claimed !== undefined && allowed(claimed)
-      ? { ok: true, reason: "referer-match" }
-      : { ok: false, reason: "referer-mismatch" };
+      ? decide(true, "referer-match")
+      : decide(false, "referer-mismatch");
   }
   return context.allowMissingOrigin
-    ? { ok: true, reason: "missing-origin-allowed" }
-    : { ok: false, reason: "missing-origin" };
+    ? decide(true, "missing-origin-allowed")
+    : decide(false, "missing-origin");
 }

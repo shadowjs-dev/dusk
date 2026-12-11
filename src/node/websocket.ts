@@ -93,6 +93,8 @@ const REFUSAL_OWNED: ReadonlySet<string> = new Set([
   "transfer-encoding",
   "connection",
 ]);
+const TEXT_ENCODER = new TextEncoder();
+const EMPTY_BYTES = new Uint8Array(0);
 
 /** Writes an HTTP response to a socket that has not been upgraded, then ends the socket. */
 async function refuse(
@@ -102,7 +104,7 @@ async function refuse(
   headers: Headers,
   body: string | null,
 ): Promise<void> {
-  const bytes = body === null ? new Uint8Array(0) : new TextEncoder().encode(body);
+  const bytes = body === null ? EMPTY_BYTES : TEXT_ENCODER.encode(body);
   const lines = [`HTTP/1.1 ${status} ${STATUS_CODES[status] ?? message}`];
   // The refusal frames its own body below: a length, coding or connection header of the response would be a second,
   // conflicting framing on the same message.

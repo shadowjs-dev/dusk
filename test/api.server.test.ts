@@ -208,4 +208,30 @@ describe("API routes", () => {
     expect(refused.status).toBe(405);
     expect(refused.headers.get("allow")).toBe("GET, HEAD, POST, OPTIONS");
   });
+
+  it("[SAPI-18] a response created outside a request is never mutated in place by finalize", async () => {
+    const shared = json({ cached: true });
+    await boot({
+      manifest: manifestOf(app, {
+        apiRoutes: [
+          {
+            id: "shared",
+            path: "/shared",
+            load: async () => apiRoute({ GET: () => shared.clone() }),
+          },
+          {
+            id: "shared-direct",
+            path: "/shared-direct",
+            load: async () => apiRoute({ GET: () => shared }),
+          },
+        ],
+      }),
+    });
+    const first = await client.get("/shared-direct");
+    const second = await client.get("/shared");
+    expect(shared.headers.get("x-request-id")).toBeNull();
+    expect(first.headers.get("x-request-id")).toBeTruthy();
+    expect(second.headers.get("x-request-id")).toBeTruthy();
+    expect(first.headers.get("x-request-id")).not.toBe(second.headers.get("x-request-id"));
+  });
 });

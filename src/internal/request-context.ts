@@ -5,6 +5,7 @@
  * Nothing here imports a Node module: the storage is found through `process.getBuiltinModule`.
  */
 import type { ContextKey, RequestEvent } from "../server/types";
+import { setOwnerReader } from "./owned-response";
 
 /** The part of `AsyncLocalStorage` this module uses. */
 interface EventStorage {
@@ -80,7 +81,11 @@ export class DuskError extends Error {
  * @since 1.0.0
  */
 export function runWithEvent<T>(event: RequestEvent, callback: () => T, enabled = true): T {
-  return storage !== undefined && enabled ? storage.run(event, callback) : callback();
+  if (storage !== undefined && enabled) {
+    setOwnerReader(tryGetRequestEvent);
+    return storage.run(event, callback);
+  }
+  return callback();
 }
 
 /**

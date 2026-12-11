@@ -40,12 +40,31 @@ export interface NotFoundPage {
 
 /** True for the abort error that a canceled request produces. */
 function isAbort(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (Reflect.get(error, "name") === "AbortError" ||
-      Reflect.get(error, "name") === "ResponseAborted")
-  );
+  if (typeof error !== "object" || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  return name === "AbortError" || name === "ResponseAborted";
+}
+
+function errorDesc(
+  status: number,
+  name: string,
+  message: string,
+  report = false,
+  headers: Headers = new Headers(),
+  issues?: readonly ValidationIssue[],
+  data?: unknown,
+  code?: string,
+): ErrorDescription {
+  return {
+    status,
+    name,
+    message,
+    headers,
+    issues,
+    data,
+    ...(code === undefined ? {} : { code }),
+    report,
+  };
 }
 
 /**
@@ -61,72 +80,36 @@ export function describeError(error: unknown, dev: boolean): ErrorDescription {
   if (error instanceof SearchValidationError) {
     // A rejected query is the client's error: 400 with the failing keys and a stable code (G-C3).
     const keys = error.issues.map((issue) => issue.path.join(".")).filter((key) => key !== "");
-    return {
-      status: 400,
-      name: "SearchValidationError",
-      message: `Invalid search parameters${keys.length > 0 ? `: ${keys.join(", ")}` : ""} (SEARCH_INVALID)`,
-      headers: new Headers(),
-      issues: error.issues.map((issue) => ({ message: issue.message, path: [...issue.path] })),
-      data: undefined,
-      code: "SEARCH_INVALID",
-      report: false,
-    };
+    return errorDesc(
+      400,
+      "SearchValidationError",
+      `Invalid search parameters${keys.length > 0 ? `: ${keys.join(", ")}` : ""} (SEARCH_INVALID)`,
+      false,
+      new Headers(),
+      error.issues.map((issue) => ({ message: issue.message, path: [...issue.path] })),
+      undefined,
+      "SEARCH_INVALID",
+    );
   }
   if (error instanceof ValidationError) {
-    return {
-      status: 400,
-      name: "ValidationError",
-      message: "Invalid input",
-      headers: error.headers,
-      issues: error.issues,
-      data: undefined,
-      report: false,
-    };
+    return errorDesc(400, "ValidationError", "Invalid input", false, error.headers, error.issues);
   }
   if (isHttpError(error)) {
     const visible = error.expose || dev;
-    return {
-      status: error.status,
-      name: "HttpError",
-      message: visible ? error.message : reasonPhrase(error.status),
-      headers: error.headers,
-      issues: undefined,
-      data: visible ? error.data : undefined,
-      report: error.status >= 500,
-    };
+    return errorDesc(
+      error.status,
+      "HttpError",
+      visible ? error.message : reasonPhrase(error.status),
+      error.status >= 500,
+      error.headers,
+      undefined,
+      visible ? error.data : undefined,
+    );
   }
-  if (isNotFound(error)) {
-    return {
-      status: 404,
-      name: "NotFound",
-      message: reasonPhrase(404),
-      headers: new Headers(),
-      issues: undefined,
-      data: undefined,
-      report: false,
-    };
-  }
-  if (isAbort(error)) {
-    return {
-      status: 499,
-      name: "Aborted",
-      message: "Client Closed Request",
-      headers: new Headers(),
-      issues: undefined,
-      data: undefined,
-      report: false,
-    };
-  }
+  if (isNotFound(error)) return errorDesc(404, "NotFound", reasonPhrase(404));
+  if (isAbort(error)) return errorDesc(499, "Aborted", "Client Closed Request");
   const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-  return {
-    status: 500,
-    name: "Error",
-    message: dev ? detail : reasonPhrase(500),
-    headers: new Headers(),
-    issues: undefined,
-    data: undefined,
-    report: true,
-  };
+  return errorDesc(500, "Error", dev ? detail : reasonPhrase(500), true);
 }
 
 /** The error object sent in JSON and RPC bodies. @internal */

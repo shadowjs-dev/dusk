@@ -1,6 +1,13 @@
+import { assertKnownOptions } from "../internal/known-options";
 import type { DuskFeature } from "../server/features";
 import { createImageRoute, type ImagesOptions } from "../server/image-route";
 import { configureImageWidths } from "../shared/image-check";
+
+const IMAGE_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ new Set(
+  "source remotePatterns processor widths maxWidth maxSourceBytes cacheControl timeoutMs fetch formats qualities maxConcurrentFetches maxConcurrentFetchesPerClient".split(
+    " ",
+  ),
+);
 
 /**
  * The `images()` feature: the image optimizer at `/_dusk/image` (`<Image>` of `@shadow-js/dusk/components`).
@@ -20,6 +27,7 @@ export function images(): DuskFeature {
     name: "images",
     install(host): void {
       const { options, runtime } = host;
+      assertKnownOptions("createHandler({ images })", options.images, IMAGE_OPTIONS);
       const images: ImagesOptions | undefined = options.images;
       // Server-rendered `<Image>` markup must name the widths the route serves: both read the same configuration.
       configureImageWidths(images?.widths);

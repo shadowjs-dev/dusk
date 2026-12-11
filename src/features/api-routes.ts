@@ -31,7 +31,11 @@ function methodsOf(loaded: unknown): ApiModule {
   const fallback: unknown =
     typeof loaded === "object" && loaded !== null ? Reflect.get(loaded, "default") : undefined;
   if (isApiModule(fallback)) return fallback;
-  throw new TypeError("an API route module must export HTTP method handlers (GET, POST, ...).");
+  throw new TypeError(
+    __DEV__
+      ? "an API route module must export HTTP method handlers (GET, POST, ...)."
+      : "DUSK_API_MODULE",
+  );
 }
 
 /**
@@ -55,7 +59,9 @@ export function apiRoutes(): DuskFeature {
       const { config } = host;
       const routes = config.manifest.apiRoutes;
       const entries = new Map(routes.map((route) => [route.id, route]));
-      if (entries.size !== routes.length) throw new TypeError("two API routes share an id.");
+      if (entries.size !== routes.length) {
+        throw new TypeError(__DEV__ ? "two API routes share an id." : "DUSK_API_DUP");
+      }
       // The route's `matchFilters` (from the manifest) apply here, as they do to pages: a value that fails is not a match.
       const matcher = createMatcher(
         routes.map((route) => ({
@@ -69,20 +75,35 @@ export function apiRoutes(): DuskFeature {
           caseSensitive: config.manifest.caseSensitive === true,
         },
       );
+      // Cache resolved API modules in production so repeat requests skip `entry.load()` and `methodsOf()`.
+      const cached = config.dev ? undefined : new Map<string, ApiModule>();
       host.capabilities.apiRoutes = {
         // A private route (a `_`-prefixed path) answers only a rewrite target: the request from outside passes "public".
-        match: async (pathname, visibility: RouteVisibility = "public") => {
+        match: (pathname, visibility: RouteVisibility = "public") => {
           const chain = matcher.match(pathname, visibility);
           const leaf = chain[chain.length - 1];
           if (leaf === undefined) return undefined;
+          const module = cached?.get(leaf.id);
+          if (module !== undefined) {
+            return {
+              id: leaf.id,
+              pattern: leaf.pattern,
+              params: leaf.params,
+              module,
+            };
+          }
           const entry = entries.get(leaf.id);
           if (entry === undefined) return undefined;
-          return {
-            id: leaf.id,
-            pattern: leaf.pattern,
-            params: leaf.params,
-            module: methodsOf(await entry.load()),
-          };
+          return entry.load().then((loaded) => {
+            const resolved = methodsOf(loaded);
+            cached?.set(leaf.id, resolved);
+            return {
+              id: leaf.id,
+              pattern: leaf.pattern,
+              params: leaf.params,
+              module: resolved,
+            };
+          });
         },
         dispatch: (event, hit, extra) => dispatchApi(event, hit.module, extra),
       };

@@ -1,4 +1,4 @@
-import { type CacheLifeProfile, resolveCacheLife } from "../shared/cache-life";
+import type { CacheLifeProfile } from "../shared/cache-life";
 import type { GlobalErrorModule } from "../shared/global-error";
 import { cacheControlOf } from "../shared/header-value";
 import { type CookieSigner, createCookieSigner } from "./cookies";
@@ -78,8 +78,8 @@ export interface ResolvedConfig {
   readonly healthPath: string | undefined;
   /** The CORS rule for API routes, or `undefined`. */
   readonly cors: ResolvedCors | undefined;
-  /** The `cacheLife` profiles in force (presets and the configured ones). */
-  readonly cacheLife: Readonly<Record<string, CacheLifeProfile>>;
+  /** Custom `cacheLife` profiles as configured; resolved by the features that read them (`dataCache()`, `rpc()`). */
+  readonly cacheLife: Readonly<Record<string, CacheLifeProfile>> | undefined;
   /** The global error document, or `undefined` for the built-in 500 page. */
   readonly globalError: GlobalErrorModule | undefined;
   /** The built-in 404 page's title and indexing, or `undefined` for the status page (`notFoundPage: false`). */
@@ -96,42 +96,25 @@ const ROOT_ID = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const RENDER_ID = /^[A-Za-z0-9_-]+$/;
 const DEPLOYMENT_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
-function positiveInteger(name: string, value: number | undefined, fallback: number): number {
+function positiveInteger(value: number | undefined, fallback: number, name?: string): number {
   const chosen = value ?? fallback;
   if (!Number.isInteger(chosen) || chosen < 1)
-    throw new RangeError(__DEV__ ? `${name} must be a positive integer.` : `DUSK_POSITIVE ${name}`);
+    throw new RangeError(__DEV__ ? `${name} must be a positive integer.` : "DUSK_POSITIVE");
   return chosen;
 }
 
 /** The form caps with their defaults, each a positive integer (`security.limits.form`). */
 function formLimitsOf(options: Partial<FormLimits> | undefined): FormLimits {
-  return {
-    maxFields: positiveInteger(
-      "limits.form.maxFields",
-      options?.maxFields,
-      DEFAULT_FORM_LIMITS.maxFields,
-    ),
-    maxFileCount: positiveInteger(
-      "limits.form.maxFileCount",
-      options?.maxFileCount,
-      DEFAULT_FORM_LIMITS.maxFileCount,
-    ),
-    maxFileBytes: positiveInteger(
-      "limits.form.maxFileBytes",
-      options?.maxFileBytes,
-      DEFAULT_FORM_LIMITS.maxFileBytes,
-    ),
-    maxFieldBytes: positiveInteger(
-      "limits.form.maxFieldBytes",
-      options?.maxFieldBytes,
-      DEFAULT_FORM_LIMITS.maxFieldBytes,
-    ),
-    maxTotalFieldBytes: positiveInteger(
-      "limits.form.maxTotalFieldBytes",
-      options?.maxTotalFieldBytes,
-      DEFAULT_FORM_LIMITS.maxTotalFieldBytes,
-    ),
-  };
+  if (options === undefined) return DEFAULT_FORM_LIMITS;
+  const out = { ...DEFAULT_FORM_LIMITS };
+  for (const key of Object.keys(DEFAULT_FORM_LIMITS) as (keyof FormLimits)[]) {
+    out[key] = positiveInteger(
+      options[key],
+      DEFAULT_FORM_LIMITS[key],
+      __DEV__ ? `limits.form.${key}` : undefined,
+    );
+  }
+  return out;
 }
 
 /** Normalizes the mount point: `""` or `/segment[/segment]` without a trailing slash. */
@@ -192,46 +175,46 @@ export function warnToConsole(message: string): void {
 
 export function resolveConfig(options: HandlerOptions): ResolvedConfig {
   const security = options.security ?? {};
+  const lim = security.limits;
   const maxBodyBytes = positiveInteger(
-    "limits.maxBodyBytes",
-    security.limits?.maxBodyBytes,
+    lim?.maxBodyBytes,
     DEFAULT_LIMITS.maxBodyBytes,
+    __DEV__ ? "limits.maxBodyBytes" : undefined,
   );
   const limits = {
     maxUrlLength: positiveInteger(
-      "limits.maxUrlLength",
-      security.limits?.maxUrlLength,
+      lim?.maxUrlLength,
       DEFAULT_LIMITS.maxUrlLength,
+      __DEV__ ? "limits.maxUrlLength" : undefined,
     ),
     maxBodyBytes,
     // A route's own limit is clamped to this ceiling, which is never below the app's limit.
     maxRouteBodyBytes: Math.max(
       maxBodyBytes,
       positiveInteger(
-        "limits.maxRouteBodyBytes",
-        security.limits?.maxRouteBodyBytes,
+        lim?.maxRouteBodyBytes,
         DEFAULT_LIMITS.maxRouteBodyBytes,
+        __DEV__ ? "limits.maxRouteBodyBytes" : undefined,
       ),
     ),
-    form: formLimitsOf(security.limits?.form),
+    form: formLimitsOf(lim?.form),
     requestTimeoutMs: positiveInteger(
-      "limits.requestTimeoutMs",
-      security.limits?.requestTimeoutMs,
+      lim?.requestTimeoutMs,
       DEFAULT_LIMITS.requestTimeoutMs,
+      __DEV__ ? "limits.requestTimeoutMs" : undefined,
     ),
     streamTimeoutMs: positiveInteger(
-      "limits.streamTimeoutMs",
-      security.limits?.streamTimeoutMs,
+      lim?.streamTimeoutMs,
       DEFAULT_LIMITS.streamTimeoutMs,
+      __DEV__ ? "limits.streamTimeoutMs" : undefined,
     ),
   };
   const dev = options.dev ?? __DEV__;
   const warn = options.onWarning ?? warnToConsole;
   const trustedOrigins = normalizeOrigins(options.trustedOrigins ?? []);
   const csrfOptions = security.csrf;
-  const csrfTrusted = normalizeOrigins(
-    csrfOptions === false || csrfOptions === undefined ? [] : (csrfOptions.trustedOrigins ?? []),
-  );
+  const csrfObj = csrfOptions === false ? undefined : csrfOptions;
+  const csrfTrusted = normalizeOrigins(csrfObj?.trustedOrigins ?? []);
   for (const origin of trustedOrigins) csrfTrusted.add(origin);
   const csp = security.csp === false || security.csp === undefined ? undefined : security.csp;
   if (csp !== undefined) buildCsp(csp, "validation-nonce"); // fails now, not on the first request
@@ -273,7 +256,7 @@ export function resolveConfig(options: HandlerOptions): ResolvedConfig {
     options.healthPath === false ? undefined : (options.healthPath ?? "/_dusk/health");
   const base = normalizeBase(options.base);
   const trust = security.trustProxy;
-  const cacheLife = resolveCacheLife(options.cacheLife);
+  const cacheLife = options.cacheLife;
   const cors = resolveCors(security.cors);
   if (options.deploymentId !== undefined && !DEPLOYMENT_ID.test(options.deploymentId)) {
     throw new TypeError(
@@ -298,18 +281,12 @@ export function resolveConfig(options: HandlerOptions): ResolvedConfig {
     csp,
     csrf: {
       enabled: csrfOptions !== false,
-      allowMissingOrigin:
-        csrfOptions === false || csrfOptions === undefined
-          ? false
-          : csrfOptions.allowMissingOrigin === true,
+      allowMissingOrigin: csrfObj?.allowMissingOrigin === true,
       trusted: csrfTrusted,
       rewriteHosts:
-        csrfOptions === false ||
-        csrfOptions === undefined ||
-        csrfOptions.rewriteHosts === undefined ||
-        csrfOptions.rewriteHosts.length === 0
+        csrfObj?.rewriteHosts === undefined || csrfObj.rewriteHosts.length === 0
           ? undefined
-          : compileHostRules(csrfOptions.rewriteHosts),
+          : compileHostRules(csrfObj.rewriteHosts),
     },
     signer:
       security.cookieSecrets === undefined || security.cookieSecrets.length === 0
@@ -332,19 +309,27 @@ export function resolveConfig(options: HandlerOptions): ResolvedConfig {
     },
     renderId,
     renderHeader: options.renderHeader === true,
-    maxPayloadBytes: positiveInteger("maxPayloadBytes", options.maxPayloadBytes, 2 * 1024 * 1024),
+    maxPayloadBytes: positiveInteger(
+      options.maxPayloadBytes,
+      2 * 1024 * 1024,
+      __DEV__ ? "maxPayloadBytes" : undefined,
+    ),
     rpc: {
       maxGetPayloadChars: positiveInteger(
-        "rpc.maxGetPayloadChars",
         options.rpc?.maxGetPayloadChars,
         4096,
+        __DEV__ ? "rpc.maxGetPayloadChars" : undefined,
       ),
       maxResponseBytes: positiveInteger(
-        "rpc.maxResponseBytes",
         options.rpc?.maxResponseBytes,
         8 * 1024 * 1024,
+        __DEV__ ? "rpc.maxResponseBytes" : undefined,
       ),
-      maxBatchSize: positiveInteger("rpc.maxBatchSize", options.rpc?.maxBatchSize, 25),
+      maxBatchSize: positiveInteger(
+        options.rpc?.maxBatchSize,
+        25,
+        __DEV__ ? "rpc.maxBatchSize" : undefined,
+      ),
     },
     healthPath,
     cors,

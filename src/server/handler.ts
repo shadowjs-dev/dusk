@@ -7,6 +7,7 @@ import {
 import { randomNonce } from "../internal/encoding";
 import { HttpError } from "../internal/http-error";
 import { assertKnownOptions } from "../internal/known-options";
+import { claimOwnedResponse, markOwnedResponse } from "../internal/owned-response";
 import { isRedirect, redirectStatus } from "../internal/redirect";
 import type { ResolvedRouting, RouteRule } from "../shared/routing-config";
 import { NO_ROUTING } from "../shared/routing-empty";
@@ -14,7 +15,7 @@ import { NAV_PATH, RPC_PREFIX } from "../shared/wire";
 import { takeAfterTasks } from "./after";
 import { allowedMethods, allowOf, answersMethod, bodyLimitOf } from "./api";
 import { resolveClientAddress } from "./client-address";
-import { type ResolvedConfig, resolveConfig, warnToConsole } from "./config";
+import { type ResolvedConfig, resolveConfig } from "./config";
 import { runWithEvent } from "./context";
 import { buildCsp } from "./csp";
 import { checkCsrf } from "./csrf";
@@ -28,7 +29,7 @@ import {
   redirectResponse,
 } from "./errors";
 import { EventState, visibilityOf } from "./event";
-import { bindFailureMapper } from "./failure";
+import { setDirectFailureMapper } from "./failure";
 import {
   type ApiHit,
   type ApiRoutesCapability,
@@ -80,35 +81,22 @@ import type {
 } from "./types";
 import { mergeVary } from "./vary";
 
-const ALLOWED_METHODS: ReadonlySet<string> = new Set([
-  "GET",
-  "HEAD",
-  "POST",
-  "PUT",
-  "PATCH",
-  "DELETE",
-  "OPTIONS",
-]);
+const optSet = (names: string): ReadonlySet<string> => new Set(names.split(" "));
+
 const ALLOW_HEADER = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
+const ALLOWED_METHODS: ReadonlySet<string> = /* @__PURE__ */ new Set(ALLOW_HEADER.split(", "));
 const RESERVED_PREFIX = "/_dusk/";
-const EMPTY_ENV: Readonly<Record<string, unknown>> = Object.freeze({});
-const NO_PARAMS: Readonly<Record<string, string>> = Object.freeze({});
+const EMPTY_ENV: Readonly<Record<string, unknown>> = /* @__PURE__ */ Object.freeze({});
+const NO_PARAMS: Readonly<Record<string, string>> = /* @__PURE__ */ Object.freeze({});
+const EMPTY_RULE: RouteRule = /* @__PURE__ */ Object.freeze({});
+const EMPTY_METHODS: readonly string[] = /* @__PURE__ */ Object.freeze([]);
+const PAGE_METHODS: readonly string[] = /* @__PURE__ */ Object.freeze(["GET", "HEAD", "OPTIONS"]);
 const IMAGE_PATH = "/_dusk/image";
-/** The marker the middleware's `next()` answers with in the static-file gate: the request is not answered by the app. */
-const GATE_PASS = "x-dusk-asset-pass";
-/** The headers a file answer keeps for itself: the framing and validators the static server computes. */
-const FILE_OWNED: ReadonlySet<string> = new Set([
-  "content-length",
-  "content-type",
-  "content-encoding",
-  "content-range",
-  "transfer-encoding",
-  "accept-ranges",
-  "etag",
-  "last-modified",
-  "connection",
-  "keep-alive",
-]);
+const NONE_RESOLUTION: Resolution = { kind: "none" };
+const HEALTH_HEADERS: Readonly<Record<string, string>> = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+};
 
 /**
  * What a request resolves to, before CSRF and middleware run. Each endpoint carries the capability that
@@ -140,120 +128,22 @@ type Resolution =
   | { readonly kind: "draft"; readonly enable: boolean; readonly capability: DraftCapability }
   | { readonly kind: "none" };
 
-const HANDLER_OPTIONS: ReadonlySet<string> = new Set([
-  "features",
-  "manifest",
-  "globalError",
-  "notFoundPage",
-  "mode",
-  "middleware",
-  "security",
-  "env",
-  "trustedOrigins",
-  "base",
-  "trailingSlash",
-  "dev",
-  "envSource",
-  "onError",
-  "onWarning",
-  "document",
-  "asyncContext",
-  "renderId",
-  "renderHeader",
-  "maxPayloadBytes",
-  "rpc",
-  "healthPath",
-  "cache",
-  "streams",
-  "images",
-  "routing",
-  "runMiddlewareForStaticFiles",
-  "cacheLife",
-  "draft",
-  "instrumentation",
-  "serverTiming",
-  "metrics",
-  "deploymentId",
-  "i18n",
-]);
-const IMAGE_OPTIONS: ReadonlySet<string> = new Set([
-  "source",
-  "remotePatterns",
-  "processor",
-  "widths",
-  "maxWidth",
-  "maxSourceBytes",
-  "cacheControl",
-  "timeoutMs",
-  "fetch",
-  "formats",
-  "qualities",
-  "maxConcurrentFetches",
-  "maxConcurrentFetchesPerClient",
-]);
-const STREAM_OPTIONS: ReadonlySet<string> = new Set([
-  "sseHeartbeatMs",
-  "sseMaxBufferedEvents",
-  "wsMaxMessageBytes",
-  "wsMaxMessagesPerSecond",
-  "wsPingIntervalMs",
-  "wsPongTimeoutMs",
-  "wsMaxInFlightMessages",
-  "wsMaxConnectionsPerAddress",
-  "wsMaxConnections",
-]);
-const CACHE_OPTIONS: ReadonlySet<string> = new Set([
-  "store",
-  "maxEntries",
-  "maxEntryBytes",
-  "maxInFlight",
-  "maxWaiters",
-  "renderTimeoutMs",
-  "backoffBaseMs",
-  "backoffMaxMs",
-  "now",
-  "kv",
-  "etag",
-]);
-const SECURITY_OPTIONS: ReadonlySet<string> = new Set([
-  "allowedHosts",
-  "acknowledgeNoHostCheck",
-  "headers",
-  "csp",
-  "csrf",
-  "cookieSecrets",
-  "limits",
-  "trustProxy",
-  "nonce",
-  "cors",
-  "requestId",
-  "methodNotAllowed",
-  "defaultCacheControl",
-]);
-const LIMIT_OPTIONS: ReadonlySet<string> = new Set([
-  "maxUrlLength",
-  "maxBodyBytes",
-  "maxRouteBodyBytes",
-  "form",
-  "requestTimeoutMs",
-  "streamTimeoutMs",
-]);
-const FORM_LIMIT_OPTIONS: ReadonlySet<string> = new Set([
-  "maxFields",
-  "maxFileCount",
-  "maxFileBytes",
-  "maxFieldBytes",
-  "maxTotalFieldBytes",
-]);
+const HANDLER_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ optSet(
+  "features manifest globalError notFoundPage mode middleware security env trustedOrigins base trailingSlash dev envSource onError onWarning document asyncContext renderId renderHeader maxPayloadBytes rpc healthPath cache streams images routing runMiddlewareForStaticFiles cacheLife draft instrumentation serverTiming metrics deploymentId i18n",
+);
+const SECURITY_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ optSet(
+  "allowedHosts acknowledgeNoHostCheck headers csp csrf cookieSecrets limits trustProxy nonce cors requestId methodNotAllowed defaultCacheControl",
+);
+const LIMIT_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ optSet(
+  "maxUrlLength maxBodyBytes maxRouteBodyBytes form requestTimeoutMs streamTimeoutMs",
+);
+const FORM_LIMIT_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ optSet(
+  "maxFields maxFileCount maxFileBytes maxFieldBytes maxTotalFieldBytes",
+);
 /** Options that only page rendering reads: given without `pages()`, they would be silently ignored. */
-const PAGE_OPTIONS: readonly (keyof HandlerOptions)[] = [
-  "mode",
-  "document",
-  "i18n",
-  "renderId",
-  "renderHeader",
-  "maxPayloadBytes",
-];
+/** Options that require a specific feature: given without it, they would be silently ignored. */
+const FEATURE_OPTIONS =
+  "routing:routing cache:isr images:images streams:streams globalError:pages draft:draftMode rpc:rpc mode:pages document:pages i18n:pages renderId:pages renderHeader:pages maxPayloadBytes:pages";
 
 /**
  * Refuses a handler whose manifest or options need a feature it does not have. Runs once, after every
@@ -285,30 +175,10 @@ function checkNeeds(
   if (routing.routeRules.some((entry) => entry.rule.revalidate !== undefined)) {
     if (capabilities.isr === undefined) need("isr", __DEV__ ? "a route rule with revalidate" : "");
   }
-  if (options.routing !== undefined && capabilities.routing === undefined) {
-    need("routing", __DEV__ ? 'the option "routing"' : "");
-  }
-  if (options.cache !== undefined && capabilities.isr === undefined) {
-    need("isr", __DEV__ ? 'the option "cache"' : "");
-  }
-  if (options.images !== undefined && capabilities.images === undefined) {
-    need("images", __DEV__ ? 'the option "images"' : "");
-  }
-  if (options.streams !== undefined && capabilities.streams === undefined) {
-    need("streams", __DEV__ ? 'the option "streams"' : "");
-  }
-  if (options.globalError !== undefined && capabilities.pages === undefined) {
-    need("pages", __DEV__ ? 'the option "globalError"' : "");
-  }
-  if (options.draft !== undefined && capabilities.draftMode === undefined) {
-    need("draftMode", __DEV__ ? 'the option "draft"' : "");
-  }
-  if (options.rpc !== undefined && capabilities.rpc === undefined) {
-    need("rpc", __DEV__ ? 'the option "rpc"' : "");
-  }
-  if (capabilities.pages === undefined) {
-    for (const key of PAGE_OPTIONS) {
-      if (options[key] !== undefined) need("pages", __DEV__ ? `the option "${key}"` : "");
+  for (const pair of FEATURE_OPTIONS.split(" ")) {
+    const [key, feat] = pair.split(":") as [keyof HandlerOptions, FeatureName];
+    if (options[key] !== undefined && capabilities[feat] === undefined) {
+      need(feat, __DEV__ ? `the option "${key}"` : "");
     }
   }
 }
@@ -351,14 +221,13 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     options.security?.limits?.form,
     FORM_LIMIT_OPTIONS,
   );
-  assertKnownOptions("createHandler({ cache })", options.cache, CACHE_OPTIONS);
-  assertKnownOptions("createHandler({ streams })", options.streams, STREAM_OPTIONS);
-  assertKnownOptions("createHandler({ images })", options.images, IMAGE_OPTIONS);
   if (
     options.runMiddlewareForStaticFiles !== undefined &&
     typeof options.runMiddlewareForStaticFiles !== "boolean"
   ) {
-    throw new TypeError("runMiddlewareForStaticFiles must be true or false.");
+    throw new TypeError(
+      __DEV__ ? "runMiddlewareForStaticFiles must be true or false." : "DUSK_STATIC_MW",
+    );
   }
   const config: ResolvedConfig = resolveConfig(options);
   let hostNoteSent = false;
@@ -378,9 +247,9 @@ export function createHandler(options: HandlerOptions): DuskHandler {
   // every lookup then answers "no rule", which is what it would answer anyway.
   let routing: ResolvedRouting = NO_ROUTING;
   let routingModule: typeof Routing | undefined;
-  /** The merged route rule of a path (`{}` when the handler declares none). */
+  /** The merged route rule of a path (`EMPTY_RULE` when the handler declares none). */
   const ruleOf = (path: string): RouteRule =>
-    routingModule === undefined ? {} : routingModule.effectiveRule(routing, path);
+    routingModule === undefined ? EMPTY_RULE : routingModule.effectiveRule(routing, path);
 
   // An error can pass several places (the loader wrapper, then the page, then the response
   // mapping); the sink should hear about it once.
@@ -393,6 +262,8 @@ export function createHandler(options: HandlerOptions): DuskHandler {
   ): void => {
     const hook = instrumentation.onRequestError;
     if (hook === undefined) return;
+    const logHookError = (hookError: unknown): void =>
+      console.error("[dusk] instrumentation.onRequestError failed", hookError);
     try {
       const outcome = hook(error, event?.request, {
         phase,
@@ -400,13 +271,9 @@ export function createHandler(options: HandlerOptions): DuskHandler {
         routeId: event?.route.id,
         requestId: event?.id,
       });
-      if (outcome instanceof Promise) {
-        outcome.catch((hookError: unknown) =>
-          console.error("[dusk] instrumentation.onRequestError failed", hookError),
-        );
-      }
+      if (outcome instanceof Promise) outcome.catch(logHookError);
     } catch (hookError) {
-      console.error("[dusk] instrumentation.onRequestError failed", hookError);
+      logHookError(hookError);
     }
   };
 
@@ -506,60 +373,82 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     // is sent in both shapes, so a client can see the methods the route accepts.
     if (description.status === 405 && !headers.has("allow")) headers.set("allow", ALLOW_HEADER);
     if (description.status === 405 && config.methodNotAllowed === "empty") {
-      return new Response(null, { status: 405, headers });
+      return markOwnedResponse(new Response(null, { status: 405, headers }), event);
     }
     const json = event.route.kind === "api" || wantsJson(event.request);
-    if (json) {
-      headers.set("content-type", "application/json; charset=utf-8");
-      const body = JSON.stringify({ error: errorBody(description, event.id) });
-      return new Response(event.method === "HEAD" ? null : body, {
+    headers.set(
+      "content-type",
+      json ? "application/json; charset=utf-8" : "text/html; charset=utf-8",
+    );
+    const body = json
+      ? JSON.stringify({ error: errorBody(description, event.id) })
+      : errorPageHtml(description.status, description.message, event.id, event.document.lang);
+    return markOwnedResponse(
+      new Response(event.method === "HEAD" ? null : body, {
         status: description.status,
         headers,
-      });
-    }
-    headers.set("content-type", "text/html; charset=utf-8");
-    const body = errorPageHtml(
-      description.status,
-      description.message,
-      event.id,
-      event.document.lang,
+      }),
+      event,
     );
-    return new Response(event.method === "HEAD" ? null : body, {
-      status: description.status,
-      headers,
-    });
   };
 
-  /** Adds cookies, secure headers, CSP, the cache-control default and the request id, then finishes the answer (finish.ts). */
-  const finalize = async (event: EventState, response: Response): Promise<Response> => {
-    const headers = new Headers(response.headers);
-    for (const [name, value] of event.responseHeaders) {
-      if (name === "set-cookie") continue;
-      // `Vary` is a list both sides add to (CORS adds `Origin`): the route's own names do not drop the framework's.
-      if (name === "vary") mergeVary(headers, value);
-      else if (!headers.has(name)) headers.set(name, value);
+  // Precomputed once per handler: avoids allocating a fresh header tuple list on every request.
+  const secureHeaders =
+    config.headers === false
+      ? undefined
+      : ([
+          secureHeaderEntries(config.headers, false),
+          secureHeaderEntries(config.headers, true),
+        ] as const);
+  let finishModule: typeof import("./finish") | undefined;
+
+  const noEtag = (event: EventState, h: Headers): boolean =>
+    !h.has("etag") && !(config.cacheEtag && event.route.kind === "page" && h.has("content-length"));
+
+  /**
+   * Adds cookies, secure headers, CSP, the cache-control default and the request id, then finishes
+   * the answer. Mutates freshly-created request-owned responses in place when possible to avoid
+   * cloning `Headers` and `Response`, and returns synchronously whenever `finish.ts` is not needed.
+   */
+  const finalizeFast = (event: EventState, response: Response): Response | Promise<Response> => {
+    const canFinishSync =
+      event.method !== "HEAD" &&
+      event.etagPolicy !== true &&
+      !event.hasCookies &&
+      !event.hasResponseHeaders;
+    const inPlace =
+      canFinishSync && noEtag(event, response.headers) && claimOwnedResponse(response, event);
+    const headers = inPlace ? response.headers : new Headers(response.headers);
+    if (event.hasResponseHeaders) {
+      for (const [name, value] of event.responseHeaders) {
+        if (name === "set-cookie") continue;
+        // `Vary` is a list both sides add to (CORS adds `Origin`): the route's own names do not drop the framework's.
+        if (name === "vary") mergeVary(headers, value);
+        else if (!headers.has(name)) headers.set(name, value);
+      }
+      for (const value of event.responseHeaders.getSetCookie()) headers.append("set-cookie", value);
     }
     // An origin that is not listed (or none) gets a different answer from a listed one (it has no grant): a shared cache
     // must key on `Origin` for every answer of an API route, or it hands one the other's. Added here, after the route ran,
     // because a route that sets `event.responseHeaders` `Vary` replaces whatever was put there before it.
     if (config.cors !== undefined && event.route.kind === "api") mergeVary(headers, "origin");
-    for (const value of event.responseHeaders.getSetCookie()) headers.append("set-cookie", value);
-    for (const cookie of event.cookies.serialized()) headers.append("set-cookie", cookie);
-    if (config.headers !== false) {
-      for (const [name, value] of secureHeaderEntries(
-        config.headers,
-        event.url.protocol === "https:",
-      )) {
+    if (event.hasCookies) {
+      for (const cookie of event.cookies.serialized()) headers.append("set-cookie", cookie);
+    }
+    if (secureHeaders !== undefined) {
+      for (const [name, value] of secureHeaders[event.url.protocol === "https:" ? 1 : 0]) {
         if (!headers.has(name)) headers.set(name, value);
       }
     }
-    const isHtml = (headers.get("content-type") ?? "").toLowerCase().startsWith("text/html");
-    if (config.csp !== undefined && isHtml) {
-      const name =
-        config.csp.reportOnly === true
-          ? "content-security-policy-report-only"
-          : "content-security-policy";
-      if (!headers.has(name)) headers.set(name, buildCsp(config.csp, event.nonce));
+    if (config.csp !== undefined) {
+      const contentType = headers.get("content-type");
+      if (contentType?.toLowerCase().startsWith("text/html")) {
+        const name =
+          config.csp.reportOnly === true
+            ? "content-security-policy-report-only"
+            : "content-security-policy";
+        if (!headers.has(name)) headers.set(name, buildCsp(config.csp, event.nonce));
+      }
     }
     // Header rules (`headers` in the config and the `headers` of route rules) match the path asked for. They run after
     // the secure headers and the CSP above, and only fill a name that is still absent (a header the handler or those
@@ -579,8 +468,10 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       )) {
         if (override || !headers.has(name)) headers.set(name, value);
       }
-      for (const [name, value] of Object.entries(routeRule?.headers ?? {})) {
-        if (!headers.has(name)) headers.set(name, value);
+      if (routeRule?.headers !== undefined) {
+        for (const [name, value] of Object.entries(routeRule.headers)) {
+          if (!headers.has(name)) headers.set(name, value);
+        }
       }
     }
     // The cache-control default: a route rule's `cacheControl` for its path, else `security.defaultCacheControl`.
@@ -594,16 +485,26 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     if (config.requestId !== false && !headers.has("x-request-id")) {
       headers.set("x-request-id", config.requestId(event));
     }
-    // The entity tags and the final response (finish.ts, loaded on first use), then the observation of the request
-    // (`Server-Timing`, the status for spans and metrics).
-    const answered = await (await import("./finish")).finishAnswer(
-      event,
-      response,
-      headers,
-      config.cacheEtag,
-    );
-    return event.obs?.done(answered) ?? answered;
+    if (canFinishSync && noEtag(event, headers)) {
+      const answered = inPlace
+        ? response
+        : new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers,
+          });
+      return event.obs?.done(answered) ?? answered;
+    }
+    return (async (): Promise<Response> => {
+      finishModule ??= await import("./finish");
+      const answered = await finishModule.finishAnswer(event, response, headers, config.cacheEtag);
+      return event.obs?.done(answered) ?? answered;
+    })();
   };
+
+  /** Async view of `finalizeFast`, matching `FeatureHost.finalize`. */
+  const finalize = (event: EventState, response: Response): Promise<Response> =>
+    Promise.resolve(finalizeFast(event, response));
 
   const capabilities: Capabilities = {};
   const host: FeatureHost = {
@@ -634,24 +535,100 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       rewrites.fallback.length >
     0;
 
-  // The route matcher of the base: strips the mount point from a path. The pages, API and stream matchers
-  // match routes; this one only the base.
-  const baseMatcher = createMatcher([], {
-    basePath: config.base,
-    caseSensitive: config.manifest.caseSensitive === true,
-  });
   /** The app path of a request path (without the base), or undefined when it is outside the base. */
-  const stripBase = baseMatcher.stripBase;
+  const stripBase: (pathname: string) => string | undefined =
+    config.base === ""
+      ? (pathname) => pathname
+      : createMatcher([], {
+          basePath: config.base,
+          caseSensitive: config.manifest.caseSensitive === true,
+        }).stripBase;
   const matchesPage = (event: EventState): boolean =>
     (capabilities.pages?.match(event.url.pathname, visibilityOf(event)).length ?? 0) > 0;
 
-  /** Resolves a request to what will answer it. No application handler code runs here. */
-  const resolve = async (event: EventState, shell: boolean): Promise<Resolution> => {
+  /** Chooses the winning candidate from the matched stream, API and page routes. */
+  const resolveCandidates = (
+    event: EventState,
+    pathname: string,
+    appPath: string,
+    visibility: "public" | "all",
+    streamHit: StreamHit | undefined,
+    apiHit: ApiHit | undefined,
+  ): Resolution => {
+    const chain: readonly RouteMatch[] = capabilities.pages?.match(pathname, visibility) ?? [];
+    let winnerKind: "stream" | "api" | "page" | undefined;
+    if (streamHit === undefined && chain.length === 0) {
+      if (apiHit !== undefined) winnerKind = "api";
+    } else if (streamHit === undefined && apiHit === undefined) {
+      winnerKind = "page";
+    } else {
+      const candidates: RouteCandidate[] = [];
+      if (streamHit !== undefined) {
+        candidates.push({ kind: "stream", pattern: streamHit.pattern, claims: true });
+      }
+      if (apiHit !== undefined) {
+        candidates.push({
+          kind: "api",
+          pattern: apiHit.pattern,
+          claims: answersMethod(apiHit.module, event.method),
+        });
+      }
+      if (chain.length > 0) {
+        const claims =
+          event.method === "GET" || event.method === "HEAD" || event.method === "OPTIONS";
+        candidates.push({ kind: "page", pattern: patternOfChain(chain), claims });
+      }
+      winnerKind = pickCandidate(candidates)?.kind;
+    }
+    if (winnerKind === "stream" && capabilities.streams !== undefined && streamHit !== undefined) {
+      return { kind: "stream", hit: streamHit, capability: capabilities.streams };
+    }
+    // Every method the candidates on this path answer, for `Allow`: a refusal lists the union, not one route's list.
+    const pageMethods: readonly string[] = chain.length > 0 ? PAGE_METHODS : EMPTY_METHODS;
+    if (winnerKind === "api" && capabilities.apiRoutes !== undefined && apiHit !== undefined) {
+      const canonical =
+        event.rewritten || config.trailingSlash === "preserve"
+          ? undefined
+          : trailingSlashTarget(
+              config.base === "" ? pathname : pathname.slice(config.base.length),
+              config.trailingSlash,
+            );
+      return {
+        kind: "api",
+        hit: apiHit,
+        capability: capabilities.apiRoutes,
+        extra: pageMethods,
+        ...(canonical === undefined ? {} : { canonical: `${config.base}${canonical}` }),
+      };
+    }
+    // A page answers GET and HEAD. For another method on a path an API route also matches, the refusal (405) or the
+    // OPTIONS answer lists the methods of both.
+    if (
+      winnerKind === "page" &&
+      apiHit !== undefined &&
+      capabilities.apiRoutes !== undefined &&
+      event.method !== "GET" &&
+      event.method !== "HEAD"
+    ) {
+      return { kind: "allow", allow: allowOf([...allowedMethods(apiHit.module), ...pageMethods]) };
+    }
+    if (capabilities.pages === undefined) return NONE_RESOLUTION;
+    // A route rule with `ssr: false` answers the shell, like `defineRoute({ ssr: false })`.
+    return {
+      kind: "page",
+      shell: ruleOf(appPath).ssr === false,
+      pages: capabilities.pages,
+      ...(chain.length > 0 ? { pattern: patternOfChain(chain) } : {}),
+    };
+  };
+
+  /** Resolves a request to what will answer it. Returns synchronously when no async module load is needed. */
+  const resolve = (event: EventState, shell: boolean): Resolution | Promise<Resolution> => {
     const pathname = event.url.pathname;
     if (config.healthPath !== undefined && pathname === config.healthPath)
       return { kind: "health" };
     const appPath = stripBase(pathname);
-    if (appPath === undefined) return { kind: "none" };
+    if (appPath === undefined) return NONE_RESOLUTION;
     const draft = capabilities.draftMode?.match(appPath);
     if (draft !== undefined && capabilities.draftMode !== undefined) {
       return { kind: "draft", enable: draft.enable, capability: capabilities.draftMode };
@@ -666,118 +643,107 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       if (appPath.startsWith(RPC_PREFIX) && capabilities.rpc !== undefined) {
         const id = appPath.slice(RPC_PREFIX.length);
         return id.includes("/")
-          ? { kind: "none" }
+          ? NONE_RESOLUTION
           : { kind: "rpc", id, capability: capabilities.rpc };
       }
-      return { kind: "none" };
+      return NONE_RESOLUTION;
     }
     if (shell) {
       return capabilities.pages === undefined
-        ? { kind: "none" }
+        ? NONE_RESOLUTION
         : { kind: "page", shell: true, pages: capabilities.pages };
     }
     // Stream routes, API routes and pages are candidates; the most specific pattern answers (see `precedence.ts`).
     const visibility = visibilityOf(event);
-    const streamHit =
-      capabilities.streams === undefined
-        ? undefined
-        : await capabilities.streams.match(pathname, visibility);
-    const apiHit =
-      capabilities.apiRoutes === undefined
-        ? undefined
-        : await capabilities.apiRoutes.match(pathname, visibility);
-    const chain: readonly RouteMatch[] = capabilities.pages?.match(pathname, visibility) ?? [];
-    const candidates: RouteCandidate[] = [];
-    if (streamHit !== undefined) {
-      candidates.push({ kind: "stream", pattern: streamHit.pattern, claims: true });
+    if (capabilities.streams !== undefined) {
+      return (async (): Promise<Resolution> => {
+        const streamHit = await capabilities.streams?.match(pathname, visibility);
+        const apiHit =
+          capabilities.apiRoutes === undefined
+            ? undefined
+            : await capabilities.apiRoutes.match(pathname, visibility);
+        return resolveCandidates(event, pathname, appPath, visibility, streamHit, apiHit);
+      })();
     }
-    if (apiHit !== undefined) {
-      candidates.push({
-        kind: "api",
-        pattern: apiHit.pattern,
-        claims: answersMethod(apiHit.module, event.method),
-      });
+    const apiMatch = capabilities.apiRoutes?.match(pathname, visibility);
+    if (apiMatch instanceof Promise) {
+      return apiMatch.then((apiHit) =>
+        resolveCandidates(event, pathname, appPath, visibility, undefined, apiHit),
+      );
     }
-    if (chain.length > 0) {
-      const claims =
-        event.method === "GET" || event.method === "HEAD" || event.method === "OPTIONS";
-      candidates.push({ kind: "page", pattern: patternOfChain(chain), claims });
-    }
-    const winner = pickCandidate(candidates);
-    if (
-      winner?.kind === "stream" &&
-      capabilities.streams !== undefined &&
-      streamHit !== undefined
-    ) {
-      return { kind: "stream", hit: streamHit, capability: capabilities.streams };
-    }
-    // Every method the candidates on this path answer, for `Allow`: a refusal lists the union, not one route's list.
-    const pageMethods: readonly string[] = chain.length > 0 ? ["GET", "HEAD", "OPTIONS"] : [];
-    if (winner?.kind === "api" && capabilities.apiRoutes !== undefined && apiHit !== undefined) {
-      // The trailing-slash policy applies to API routes as it does to pages. The check is skipped for a rewrite
-      // target: the client asked for another address.
-      const canonical = event.rewritten
-        ? undefined
-        : trailingSlashTarget(pathname.slice(config.base.length), config.trailingSlash);
-      return {
-        kind: "api",
-        hit: apiHit,
-        capability: capabilities.apiRoutes,
-        extra: pageMethods,
-        ...(canonical === undefined ? {} : { canonical: `${config.base}${canonical}` }),
-      };
-    }
-    // A page answers GET and HEAD. For another method on a path an API route also matches, the refusal (405) or the
-    // OPTIONS answer lists the methods of both.
-    if (
-      winner?.kind === "page" &&
-      apiHit !== undefined &&
-      capabilities.apiRoutes !== undefined &&
-      event.method !== "GET" &&
-      event.method !== "HEAD"
-    ) {
-      return { kind: "allow", allow: allowOf([...allowedMethods(apiHit.module), ...pageMethods]) };
-    }
-    if (capabilities.pages === undefined) return { kind: "none" };
-    // A route rule with `ssr: false` answers the shell, like `defineRoute({ ssr: false })`.
-    return {
-      kind: "page",
-      shell: ruleOf(appPath).ssr === false,
-      pages: capabilities.pages,
-      ...(chain.length > 0 ? { pattern: patternOfChain(chain) } : {}),
-    };
+    return resolveCandidates(event, pathname, appPath, visibility, undefined, apiMatch);
   };
 
   /** Runs one resolved request through CSRF and the middleware onion. */
-  const answer = async (event: EventState, resolution: Resolution): Promise<Response> => {
+  const answer = (event: EventState, resolution: Resolution): Response | Promise<Response> => {
     if (resolution.kind === "health") {
-      return new Response(event.method === "HEAD" ? null : '{"status":"ok"}', {
-        status: 200,
-        headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
-      });
+      return markOwnedResponse(
+        new Response(event.method === "HEAD" ? null : '{"status":"ok"}', {
+          status: 200,
+          headers: HEALTH_HEADERS,
+        }),
+        event,
+      );
     }
-    const route: RouteInfo =
-      resolution.kind === "stream"
-        ? { kind: "stream", id: resolution.hit.id, params: NO_PARAMS }
-        : resolution.kind === "api"
-          ? { kind: "api", id: resolution.hit.id, params: resolution.hit.params }
-          : resolution.kind === "rpc"
-            ? { kind: "rpc", id: resolution.id, params: NO_PARAMS }
-            : resolution.kind === "page" || resolution.kind === "allow"
-              ? { kind: "page", id: undefined, params: NO_PARAMS }
-              : { kind: "none", id: undefined, params: NO_PARAMS };
+    const kind = resolution.kind;
+    const route: RouteInfo = {
+      kind:
+        kind === "allow"
+          ? "page"
+          : kind === "stream" || kind === "api" || kind === "rpc" || kind === "page"
+            ? kind
+            : "none",
+      id:
+        kind === "stream" || kind === "api"
+          ? resolution.hit.id
+          : kind === "rpc"
+            ? resolution.id
+            : undefined,
+      params: kind === "api" ? resolution.hit.params : NO_PARAMS,
+    };
     event.route = route;
     event.obs?.routed(resolution);
     // The body limit of this request: the route's own `maxBodyBytes` when its handler declares one (clamped to the
     // ceiling), else the app's. A declared length over it is refused here, before the middleware and before a byte is read.
     const routeLimit =
-      resolution.kind === "api" ? bodyLimitOf(resolution.hit.module, event.method) : undefined;
+      kind === "api" ? bodyLimitOf(resolution.hit.module, event.method) : undefined;
     event.bodyCap.limit =
       routeLimit === undefined
         ? config.limits.maxBodyBytes
         : Math.min(routeLimit, config.limits.maxRouteBodyBytes);
     // A server function's own limit is applied by its handler (rpc.ts), once the function is loaded.
-    if (resolution.kind !== "rpc") refuseDeclaredLength(event.request.headers, event.bodyCap.limit);
+    if (kind !== "rpc") refuseDeclaredLength(event.request.headers, event.bodyCap.limit);
+    // Synchronous fast path for API routes without CORS, middleware, folder middleware or observation.
+    const reqMethod = event.method;
+    const isSafeMethod = reqMethod === "GET" || reqMethod === "HEAD" || reqMethod === "OPTIONS";
+    if (
+      kind === "api" &&
+      config.cors === undefined &&
+      config.manifest.middleware === undefined &&
+      (event.rewritten || config.middleware.length === 0) &&
+      event.obs === undefined &&
+      watchLargeBody === undefined &&
+      (isSafeMethod || !config.csrf.enabled || resolution.hit.module.csrf === false)
+    ) {
+      if (resolution.canonical !== undefined) {
+        return redirectResponse(`${resolution.canonical}${event.url.search}`, 308);
+      }
+      const outcome = resolution.capability.dispatch(event, resolution.hit, resolution.extra);
+      const after = (res: Response): Response | Promise<Response> => {
+        const moved = rewriteOf(res);
+        return moved !== undefined ? rewriteTo(event, moved) : res;
+      };
+      return outcome instanceof Promise ? outcome.then(after) : after(outcome);
+    }
+    return answerAsync(event, resolution, route);
+  };
+
+  /** Full async dispatch path (CORS, CSRF, middleware onion, pages, streams, RPC, observability). */
+  const answerAsync = async (
+    event: EventState,
+    resolution: Resolution,
+    route: RouteInfo,
+  ): Promise<Response> => {
     // CORS for listed origins (`security.cors`): a preflight is answered here, before the route runs.
     // The runtime loads only for a handler that sets `security.cors` (see `cors-headers.ts`).
     // An origin the rule lists, for a method it allows, is trusted by the CSRF check below: the preflight just agreed to
@@ -801,7 +767,14 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     const csrfApplies = resolution.kind !== "api" || resolution.hit.module.csrf !== false;
     // A refusal that waits for the app-wide middleware (see below).
     let refusal: HttpError | undefined;
-    if (config.csrf.enabled && csrfApplies) {
+    const reqMethod = event.method;
+    if (
+      config.csrf.enabled &&
+      csrfApplies &&
+      reqMethod !== "GET" &&
+      reqMethod !== "HEAD" &&
+      reqMethod !== "OPTIONS"
+    ) {
       const decision = checkCsrf(event.request, {
         origin: event.url.origin,
         trustedOrigins: trusted,
@@ -852,16 +825,14 @@ export function createHandler(options: HandlerOptions): DuskHandler {
           if (resolution.canonical !== undefined) {
             return redirectResponse(`${resolution.canonical}${event.url.search}`, 308);
           }
-          // The folders' `_middleware` run first; the module's own `middleware` runs inside dispatch.
-          // No `_middleware` file in the app: no folder chain, and the module that builds one is not loaded.
-          const folders =
-            config.manifest.middleware === undefined
-              ? []
-              : await (await import("./api-middleware")).apiMiddlewareFor(
-                  config.manifest.middleware,
-                  resolution.hit.id,
-                );
-          return runMiddleware(folders, event, () =>
+          if (config.manifest.middleware === undefined) {
+            return resolution.capability.dispatch(event, resolution.hit, resolution.extra);
+          }
+          const folders = await (await import("./api-middleware")).apiMiddlewareFor(
+            config.manifest.middleware,
+            resolution.hit.id,
+          );
+          return runMiddleware(folders, event, async () =>
             resolution.capability.dispatch(event, resolution.hit, resolution.extra),
           );
         }
@@ -881,13 +852,14 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       }
     };
     const obs = event.obs;
+    const target =
+      obs === undefined ? endpoint : () => obs.endpoint(resolution.kind, route.id, endpoint);
     let outcome: Response;
     try {
-      outcome = await runMiddleware(
-        event.rewritten ? [] : config.middleware,
-        event,
-        obs === undefined ? endpoint : () => obs.endpoint(resolution.kind, route.id, endpoint),
-      );
+      outcome =
+        event.rewritten || config.middleware.length === 0
+          ? await target()
+          : await runMiddleware(config.middleware, event, target);
     } catch (error) {
       // The middleware's own failure does not replace the refusal it was run under.
       throw refusal ?? error;
@@ -945,7 +917,7 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     routing,
     stripBase,
     rewrite: rewriteEvent,
-    resolveAgain: (event) => resolve(event, false),
+    resolveAgain: (event) => Promise.resolve(resolve(event, false)),
     matchesPage,
   };
   const rewriteLate = async (event: EventState, resolution: Resolution): Promise<Resolution> =>
@@ -966,14 +938,11 @@ export function createHandler(options: HandlerOptions): DuskHandler {
    * Starts the `after()` tasks of a request once its response has been sent (see `after-run.ts`, loaded when a request
    * queued a task): on the platform's `waitUntil` when it has one, otherwise when the response body ends.
    */
-  const scheduleAfter = async (event: EventState, response: Response): Promise<Response> => {
+  const scheduleAfter = (event: EventState, response: Response): Response | Promise<Response> => {
     const tasks = takeAfterTasks(event);
     if (tasks.length === 0) return response;
-    return (await import("./after-run")).scheduleAfter(
-      tasks,
-      (error) => report(error, "after", event),
-      event.platform,
-      response,
+    return import("./after-run").then((mod) =>
+      mod.scheduleAfter(tasks, (error) => report(error, "after", event), event.platform, response),
     );
   };
 
@@ -982,9 +951,8 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     if (config.productionHostUnset && !hostNoteSent) {
       // The first request waits for the note, so the warning is out before its response. Then it runs as usual.
       hostNoteSent = true;
-      const warn = options.onWarning ?? warnToConsole;
       return import("./production-host-note").then(({ productionHostNote }) => {
-        warn(productionHostNote());
+        config.warn(productionHostNote());
         return handle(request, platform, shell);
       });
     }
@@ -1031,7 +999,7 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     request: Request,
     bounded: Request,
     url: URL,
-    signal: AbortSignal,
+    signal: AbortSignal | (() => AbortSignal),
     platform: unknown,
     bodyCap: BodyCap,
   ): EventState =>
@@ -1039,47 +1007,96 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       request: bounded,
       url,
       signal,
-      id: crypto.randomUUID(),
+      id: "",
       nonce: config.nonce ? randomNonce() : undefined,
       signer: config.signer,
       // Browsers accept Secure cookies from localhost over http; in development that is the default.
       secureCookies: !(config.dev && url.protocol === "http:" && isLoopback(url.hostname)),
       env: EMPTY_ENV,
       platform,
-      clientAddress: resolveClientAddress(peerOf(platform), request.headers, config.trustProxy),
+      clientAddress:
+        platform === undefined && config.trustProxy === undefined
+          ? undefined
+          : resolveClientAddress(peerOf(platform), request.headers, config.trustProxy),
       dev: config.dev,
       base: config.base,
       trailingSlash: config.trailingSlash,
-      geo: hostGeoOf(platform),
+      geo: platform === undefined ? undefined : hostGeoOf(platform),
       lang: config.document.lang,
       bodyCap,
     });
 
-  const handleRequest = async (
+  const finishResponse = (event: EventState, response: Response): Response | Promise<Response> => {
+    const finalized = finalizeFast(event, response);
+    return finalized instanceof Promise
+      ? finalized.then((done) => scheduleAfter(event, done))
+      : scheduleAfter(event, finalized);
+  };
+
+  const finishResolution = (
+    event: EventState,
+    resolution: Resolution,
+  ): Response | Promise<Response> => {
+    if (routingModule !== undefined) {
+      event.noClient =
+        ruleOf(event.rewritten ? (stripBase(event.url.pathname) ?? "/") : (event.sourcePath ?? "/"))
+          .csr === false;
+    }
+    return answer(event, resolution);
+  };
+
+  const continueWork = (event: EventState, shell: boolean): Response | Promise<Response> => {
+    const early = shell ? undefined : routeEarly(event);
+    if (early !== undefined) return early;
+    const afterResolve = (resolution: Resolution): Response | Promise<Response> =>
+      !shell &&
+      routingModule !== undefined &&
+      resolution.kind === "page" &&
+      !resolution.shell &&
+      !matchesPage(event)
+        ? rewriteLate(event, resolution).then((res) => finishResolution(event, res))
+        : finishResolution(event, resolution);
+    const resolved = resolve(event, shell);
+    return resolved instanceof Promise ? resolved.then(afterResolve) : afterResolve(resolved);
+  };
+
+  const runWorkSyncOrAsync = (
+    event: EventState,
+    platform: unknown,
+    shell: boolean,
+  ): Response | Promise<Response> => {
+    event.env = envFor(platform);
+    event.sourcePath = stripBase(event.url.pathname);
+    if (instrumentation.onRequest !== undefined || capabilities.draftMode !== undefined) {
+      return (async (): Promise<Response> => {
+        if (instrumentation.onRequest !== undefined) await notifyRequest(event);
+        if (capabilities.draftMode !== undefined) {
+          event.draft = await capabilities.draftMode.enabledFor(event.request, platform);
+        }
+        return continueWork(event, shell);
+      })();
+    }
+    return continueWork(event, shell);
+  };
+
+  const handleRequest = (
     request: Request,
     platform: unknown,
     shell: boolean,
     span?: SpanLike,
   ): Promise<Response> => {
-    if (observing !== undefined) await observing;
-    if (declaresRouting && routingModule === undefined) routingModule = await import("./routing");
+    if (observing !== undefined || (declaresRouting && routingModule === undefined)) {
+      return (async (): Promise<Response> => {
+        if (observing !== undefined) await observing;
+        if (declaresRouting && routingModule === undefined)
+          routingModule = await import("./routing");
+        return handleRequest(request, platform, shell, span);
+      })();
+    }
     // A fragment is never sent by a browser; a caller that builds a Request with one must not
     // change routing or the event's hash, so the server URL carries none (G-C4).
     const url = new URL(request.url);
-    url.hash = "";
-    // One controller per request follows the connection (`request.signal`) and the request timeout. `AbortSignal.any` is not
-    // used: Node keeps every composite signal alive after it is unreachable (about 650 bytes each), so the heap grew with
-    // the number of requests served.
-    const requestController = new AbortController();
-    const signal = requestController.signal;
-    if (request.signal.aborted) requestController.abort(request.signal.reason);
-    else {
-      request.signal.addEventListener(
-        "abort",
-        () => requestController.abort(request.signal.reason),
-        { once: true },
-      );
-    }
+    if (url.hash.length > 0) url.hash = "";
 
     // Guards that need nothing but the request line and headers.
     let rejected: HttpError | undefined;
@@ -1101,148 +1118,111 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       if (framing !== undefined) rejected = new HttpError(framing.status, framing.message);
     }
 
+    // One lazy controller per request follows the connection (`request.signal`) and the request timeout.
+    // Requests that never read `event.signal` and carry no body skip creating an AbortController and cloning `Request`.
+    // The `{ once: true }` listener stays attached after the headers are sent so streamed pages and SSE still observe
+    // mid-stream client disconnects.
+    let requestController: AbortController | undefined;
+    let timeoutReason: RequestTimeoutError | undefined;
+    const ensureSignal = (): AbortSignal => {
+      if (requestController === undefined) {
+        requestController = new AbortController();
+        if (timeoutReason !== undefined) requestController.abort(timeoutReason);
+        else if (request.signal.aborted) requestController.abort(request.signal.reason);
+        else {
+          const controller = requestController;
+          request.signal.addEventListener("abort", () => controller.abort(request.signal.reason), {
+            once: true,
+          });
+        }
+      }
+      return requestController.signal;
+    };
+
     // Bounded by the app's limit; `answer` raises it to the route's own limit before the body is read.
     const bodyCap: BodyCap = {
       limit: config.limits.maxBodyBytes,
       form: config.limits.form,
       dev: config.dev,
     };
-    const bounded = rejected === undefined ? boundRequest(request, bodyCap, signal) : request;
-    const event = newEvent(request, bounded, url, signal, platform, bodyCap);
+    const needsBound = rejected === undefined && (request.body !== null || (__DEV__ && config.dev));
+    const bounded = needsBound ? boundRequest(request, bodyCap, ensureSignal()) : request;
+    const event = newEvent(
+      request,
+      bounded,
+      url,
+      requestController === undefined ? ensureSignal : requestController.signal,
+      platform,
+      bodyCap,
+    );
 
     observer?.begin(event, span);
     // Revalidation (revalidatePath, revalidateTag) called in this request reaches the cache of this handler.
     capabilities.isr?.adopt(event);
     capabilities.dataCache?.adopt(event);
     // Middleware sees route failures as responses (see `runMiddleware`).
-    bindFailureMapper(event, (thrown) => failureResponse(event, thrown));
+    setDirectFailureMapper(event, failureResponse);
     if (rejected !== undefined) {
-      event.route = await routeOfRejection(url);
-      return finalize(event, failureResponse(event, rejected));
+      return routeOfRejection(url).then((route) => {
+        event.route = route;
+        return finalizeFast(event, failureResponse(event, rejected));
+      });
     }
-    if (request.signal.aborted) return finalize(event, new Response(null, { status: 499 }));
+    if (request.signal.aborted) {
+      return Promise.resolve(
+        finalizeFast(event, markOwnedResponse(new Response(null, { status: 499 }), event)),
+      );
+    }
+
+    let work: Response | Promise<Response>;
+    try {
+      work = runWithEvent(
+        event,
+        () => runWorkSyncOrAsync(event, platform, shell),
+        config.asyncContext,
+      );
+    } catch (error) {
+      return Promise.resolve(finishResponse(event, failureResponse(event, error)));
+    }
+    // Synchronous completion fast path: avoids `setTimeout`, `clearTimeout`, `Promise.race` and extra microtasks.
+    if (!(work instanceof Promise)) {
+      return Promise.resolve(finishResponse(event, work));
+    }
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         const error = new RequestTimeoutError(config.limits.requestTimeoutMs);
-        requestController.abort(error);
+        timeoutReason = error;
+        requestController?.abort(error);
         reject(error);
       }, config.limits.requestTimeoutMs);
     });
-    const work = runWithEvent(
-      event,
-      async (): Promise<Response> => {
-        event.env = envFor(platform);
-        event.sourcePath = stripBase(event.url.pathname);
-        await notifyRequest(event);
-        if (capabilities.draftMode !== undefined) {
-          event.draft = await capabilities.draftMode.enabledFor(event.request, platform);
-        }
-        if (!shell) {
-          const early = routeEarly(event);
-          if (early !== undefined) return early;
-        }
-        let resolution = await resolve(event, shell);
-        if (!shell && resolution.kind === "page" && !resolution.shell && !matchesPage(event)) {
-          resolution = await rewriteLate(event, resolution);
-        }
-        const currentPath = stripBase(event.url.pathname) ?? "/";
-        event.noClient = ruleOf(currentPath).csr === false;
-        return answer(event, resolution);
+    return Promise.race([work, timedOut]).then(
+      (response) => {
+        clearTimeout(timer);
+        return finishResponse(event, response);
       },
-      config.asyncContext,
+      (error: unknown) => {
+        clearTimeout(timer);
+        void work.catch((late: unknown) => {
+          // The race already answered; a later failure of the abandoned work must not vanish.
+          if (late !== error) report(late, "request", event);
+        });
+        return finishResponse(event, failureResponse(event, error));
+      },
     );
-    try {
-      return await scheduleAfter(
-        event,
-        await finalize(event, await Promise.race([work, timedOut])),
-      );
-    } catch (error) {
-      void work.catch((late: unknown) => {
-        // The race already answered; a later failure of the abandoned work must not vanish.
-        if (late !== error) report(late, "request", event);
-      });
-      return await scheduleAfter(event, await finalize(event, failureResponse(event, error)));
-    } finally {
-      clearTimeout(timer);
-    }
   };
 
   /**
-   * The static-file gate (`runMiddlewareForStaticFiles`): the global middleware runs for a request that names a file the
-   * server would serve. The guards (URL, method, Host) run first, as for any request. A middleware that calls `next()`
-   * lets the file through, with the headers and cookies it set (`fileHeaders`). Any other answer is the answer to the
-   * request: a refusal, a redirect, a failure, or the answer of a rewrite's target. The request timeout applies.
+   * The static-file gate (`runMiddlewareForStaticFiles`), loaded lazily on first use (see `static-gate.ts`).
    */
-  const gateAsset = async (request: Request, platform: unknown): Promise<AssetDecision> => {
-    const url = new URL(request.url);
-    url.hash = "";
-    const event = newEvent(request, request, url, request.signal, platform, {
-      limit: config.limits.maxBodyBytes,
-      form: config.limits.form,
-      dev: config.dev,
-    });
-    event.route = { kind: "none", id: undefined, params: NO_PARAMS };
-    event.sourcePath = stripBase(url.pathname);
-    bindFailureMapper(event, (thrown) => failureResponse(event, thrown));
-    const answer = async (response: Response): Promise<AssetDecision> => ({
-      kind: "answer",
-      response: await finalize(event, response),
-    });
-    if (
-      request.url.length > config.limits.maxUrlLength ||
-      (config.hostAllowed !== undefined && !config.hostAllowed(url.host))
-    ) {
-      return answer(failureResponse(event, new HttpError(400, "Bad Request")));
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(new RequestTimeoutError(config.limits.requestTimeoutMs));
-      }, config.limits.requestTimeoutMs);
-    });
-    try {
-      return await Promise.race([
-        runWithEvent(
-          event,
-          async (): Promise<AssetDecision> => {
-            event.env = envFor(platform);
-            const passed = new Response(null, { status: 204, headers: { [GATE_PASS]: "1" } });
-            const outcome = await runMiddleware(config.middleware, event, async () => passed);
-            if (outcome.headers.get(GATE_PASS) === null) {
-              const moved = rewriteOf(outcome);
-              return answer(moved === undefined ? outcome : await rewriteTo(event, moved));
-            }
-            return { kind: "serve", headers: fileHeaders(event, outcome) };
-          },
-          config.asyncContext,
-        ),
-        timedOut,
-      ]);
-    } catch (error) {
-      return answer(failureResponse(event, error));
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  /** The headers of a file the middleware let through: its own headers and cookies, without the framing the file owns. */
-  const fileHeaders = (event: EventState, outcome: Response): Headers => {
-    const headers = new Headers();
-    for (const [name, value] of outcome.headers) {
-      if (name === GATE_PASS || name === "set-cookie" || FILE_OWNED.has(name)) continue;
-      headers.set(name, value);
-    }
-    for (const [name, value] of event.responseHeaders) {
-      if (name === "set-cookie" || FILE_OWNED.has(name)) continue;
-      headers.set(name, value);
-    }
-    for (const cookie of outcome.headers.getSetCookie()) headers.append("set-cookie", cookie);
-    for (const cookie of event.responseHeaders.getSetCookie()) headers.append("set-cookie", cookie);
-    for (const cookie of event.cookies.serialized()) headers.append("set-cookie", cookie);
-    return headers;
-  };
+  const gateAsset = async (request: Request, platform: unknown): Promise<AssetDecision> =>
+    (await import("./static-gate")).runStaticGate(
+      { config, newEvent, stripBase, failureResponse, finalize, envFor, rewriteTo },
+      request,
+      platform,
+    );
 
   registerInstrumentation(instrumentation, (error) => report(error, "instrumentation", undefined));
   const fetchHandler: DuskHandler["fetch"] = (request, platform) =>

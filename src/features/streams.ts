@@ -1,5 +1,6 @@
 import { createMatcher } from "@shadow-js/router/core";
 import { HttpError } from "../internal/http-error";
+import { assertKnownOptions } from "../internal/known-options";
 import { resolveClientAddress } from "../server/client-address";
 import { runWithEvent } from "../server/context";
 import { RequestTimeoutError } from "../server/errors";
@@ -92,6 +93,12 @@ function resolveStreams(options: StreamOptions | undefined): StreamLimits {
   };
 }
 
+const STREAM_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ new Set(
+  "sseHeartbeatMs sseMaxBufferedEvents wsMaxMessageBytes wsMaxMessagesPerSecond wsPingIntervalMs wsPongTimeoutMs wsMaxInFlightMessages wsMaxConnectionsPerAddress wsMaxConnections".split(
+    " ",
+  ),
+);
+
 /**
  * The `streams()` feature: stream routes. A file that exports `SSE` answers a GET with an event stream; a file
  * that exports `WS` takes WebSocket upgrades (decided before a socket exists: the guards, the handshake, the
@@ -112,6 +119,7 @@ export function streams(): DuskFeature {
     name: "streams",
     install(host): void {
       const { config, runtime } = host;
+      assertKnownOptions("createHandler({ streams })", host.options.streams, STREAM_OPTIONS);
       const limits = resolveStreams(host.options.streams);
       const socketLimits = limits.websocket;
       const list = config.manifest.streams ?? [];

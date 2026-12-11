@@ -29,6 +29,8 @@ import type { DocumentAttributes, RequestEvent } from "./types";
  * `revalidatePath` and `revalidateTag` purge entries, so the next request renders again.
  */
 
+const TEXT_ENCODER = new TextEncoder();
+
 /** Handler options of the cache. @since 1.0.0 */
 export interface CacheOptions {
   /** Where pages are kept. Default: a bounded in-process store (`maxEntries`). */
@@ -444,7 +446,7 @@ function appPathOf(pathname: string, config: ResolvedCache): string {
 
 /** Strong validator of a body. */
 async function etagOf(body: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(body));
   const hex = [...new Uint8Array(digest)]
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
@@ -612,7 +614,7 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
     const body = rewriteNonce(entry.body, entry.nonce, nonce);
     const headers = new Headers();
     for (const [name, value] of entry.headers) headers.append(name, value);
-    headers.set("content-length", String(new TextEncoder().encode(body).byteLength));
+    headers.set("content-length", String(TEXT_ENCODER.encode(body).byteLength));
     headers.set("etag", entry.etag);
     headers.set("x-dusk-cache", state);
     // Age is measured from the start of the render that made the page, so a shared cache in front adds what it holds.
@@ -684,7 +686,7 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
       raw.headers.getSetCookie().length > 0 ||
       event.responseHeaders.getSetCookie().length > 0 ||
       event.cookies.serialized().length > 0;
-    const bytes = new TextEncoder().encode(text).byteLength;
+    const bytes = TEXT_ENCODER.encode(text).byteLength;
     // The page's Vary: the render's response, the headers its event set (the loaders set them there; the top-level
     // handler merges them into the response only after the cache has stored it), and the request's own, which a global
     // middleware set before the cache (the locale middleware names the headers that chose the locale the render got).

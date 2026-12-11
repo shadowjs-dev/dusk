@@ -208,7 +208,7 @@ async function call(
   };
   if (options.signal !== undefined) init.signal = options.signal;
   if (meta.method === "GET") {
-    target = `${url}?p=${base64UrlEncode(new TextEncoder().encode(body))}`;
+    target = `${url}?p=${base64UrlEncode(TEXT_ENCODER.encode(body))}`;
   } else {
     headers.set("content-type", "application/json");
     init.body = body;
@@ -216,6 +216,8 @@ async function call(
   const send = options.fetch ?? globalThis.fetch;
   return answer(await send(target, init));
 }
+
+const TEXT_ENCODER = /* @__PURE__ */ new TextEncoder();
 
 /**
  * Turns the answer of a call into its outcome: the value, or the error or redirect to throw. A

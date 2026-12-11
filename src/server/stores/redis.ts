@@ -29,6 +29,8 @@ import {
   type KeyValueClient,
 } from "../cache-store";
 
+const TEXT_ENCODER = new TextEncoder();
+
 /**
  * The commands the store uses. Everything {@link KeyValueClient} has, plus `pExpire` when the index of a tag should
  * expire (see {@link RedisStoreOptions.tagTtlSeconds}). Values are strings; a missing key reads `null`.
@@ -158,7 +160,7 @@ export function redisStore(client: RedisClient, options: RedisStoreOptions = {})
     },
     async set(key, entry) {
       const text = JSON.stringify({ v: FORMAT_VERSION, e: entry });
-      if (new TextEncoder().encode(text).byteLength > maxEntryBytes) {
+      if (TEXT_ENCODER.encode(text).byteLength > maxEntryBytes) {
         throw new RangeError(`redisStore: an entry is limited to ${maxEntryBytes} bytes.`);
       }
       const lifetime =

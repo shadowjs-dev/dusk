@@ -153,7 +153,7 @@ export function serializeCookie(name: string, value: string, options: CookieOpti
   }
   if (options.httpOnly ?? true) parts.push("HttpOnly");
   if (secure) parts.push("Secure");
-  parts.push(`SameSite=${sameSite === "lax" ? "Lax" : sameSite === "strict" ? "Strict" : "None"}`);
+  parts.push(`SameSite=${(sameSite[0] ?? "").toUpperCase()}${sameSite.slice(1)}`);
   if (options.partitioned === true) parts.push("Partitioned");
   return parts.join("; ");
 }

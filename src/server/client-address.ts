@@ -57,13 +57,22 @@ export function normalizeIp(value: string): string | undefined {
     const close = text.indexOf("]");
     if (close === -1) return undefined;
     text = text.slice(1, close);
-  } else if (text.indexOf(":") !== -1 && text.indexOf(":") === text.lastIndexOf(":")) {
-    text = text.slice(0, text.indexOf(":"));
+  } else {
+    const colon = text.indexOf(":");
+    if (colon !== -1 && colon === text.lastIndexOf(":")) text = text.slice(0, colon);
   }
   if (IPV4.test(text)) return text;
   const groups = parseIpv6(text);
   if (groups === undefined) return undefined;
-  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+  if (
+    ((groups[0] ?? 0) |
+      (groups[1] ?? 0) |
+      (groups[2] ?? 0) |
+      (groups[3] ?? 0) |
+      (groups[4] ?? 0)) ===
+      0 &&
+    groups[5] === 0xffff
+  ) {
     const high = groups[6] ?? 0;
     const low = groups[7] ?? 0;
     return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;

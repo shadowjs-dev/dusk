@@ -87,7 +87,7 @@ export async function finishAnswer(
     headers,
   });
   const outgoing = headers.getSetCookie();
-  if (final.headers.getSetCookie().length !== outgoing.length) {
+  if (outgoing.length > 0 && final.headers.getSetCookie().length !== outgoing.length) {
     final.headers.delete("set-cookie");
     for (const cookie of outgoing) final.headers.append("set-cookie", cookie);
   }

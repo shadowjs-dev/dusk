@@ -96,10 +96,10 @@ interface CaughtRender {
  * The status of a page once its render is done. A status a loader already set stands; otherwise the
  * first error a boundary caught in the shell sets it: its HTTP status, or 500 for any other error.
  */
-function statusAfterRender(status: number, caught: CaughtRender, dev: boolean): number {
+function statusAfterRender(status: number, caught: CaughtRender, event: EventState): number {
   const first = caught.first;
   if (status !== 200 || first === undefined) return status;
-  return describeError(first.error, dev).status;
+  return describeError(first.error, event).status;
 }
 
 /** Response for a status that renders no route: the built-in error document (`page`: the built-in 404's title and robots). */
@@ -318,9 +318,10 @@ export async function renderShellPage(rt: PageRuntime, event: EventState): Promi
   const body = prefix + suffix;
   const headers = htmlHeaders(buildLinkHeader(found.entry, found.stylesheets, found.preloads));
   headOut.applyHeaders(headers);
-  headers.set("content-length", String(encoder.encode(body).byteLength));
+  const bytes = encoder.encode(body);
+  headers.set("content-length", String(bytes.byteLength));
   return markOwnedResponse(
-    new Response(event.method === "HEAD" ? null : body, { status: 200, headers }),
+    new Response(event.method === "HEAD" ? null : bytes, { status: 200, headers }),
     event,
   );
 }
@@ -354,7 +355,7 @@ export async function renderPage(rt: PageRuntime, event: EventState): Promise<Re
   // of the shell decides the status (see statusAfterRender). A 4xx is an answer, so it is not reported.
   const onCaughtError = (error: unknown): void => {
     if (caught.first === undefined && caught.shellOpen) caught.first = { error };
-    if (describeError(error, config.dev).report) rt.report(error, "render", event);
+    if (describeError(error, event).report) rt.report(error, "render", event);
   };
   // The page's location is the address the client asked for; the routes are the ones the rewrite chose.
   const asked = visiblePathOf(event);
@@ -422,7 +423,7 @@ export async function renderPage(rt: PageRuntime, event: EventState): Promise<Re
       if (router.state.matches().length === 0)
         return errorDocument(event, 404, "Not Found", config.notFoundPage);
     } else if (outcome.kind === "error") {
-      const description = describeError(outcome.error, event.dev);
+      const description = describeError(outcome.error, event);
       // beforeLoad errors were reported by the route wrapper; this covers the rest (search validation).
       if (description.report && state.failures.length === 0)
         rt.report(outcome.error, "loader", event);
@@ -495,9 +496,12 @@ export async function renderPage(rt: PageRuntime, event: EventState): Promise<Re
       renderToString(() => registerDefaults(), { head });
       applyPageHead();
       const { prefix, suffix } = shellFor(head.html());
-      const html = prefix + suffix;
-      headers.set("content-length", String(encoder.encode(html).byteLength));
-      return new Response(isHead ? null : html, { status: responseStatus(event, status), headers });
+      const bytes = encoder.encode(prefix + suffix);
+      headers.set("content-length", String(bytes.byteLength));
+      return new Response(isHead ? null : bytes, {
+        status: responseStatus(event, status),
+        headers,
+      });
     }
 
     const App = config.manifest.App;
@@ -556,7 +560,7 @@ export async function renderPage(rt: PageRuntime, event: EventState): Promise<Re
         return new Response(null, { status: 499 });
       }
       // The shell has arrived, so the status is decided: a boundary error in it is a 500 (or its HttpError status).
-      status = responseStatus(event, statusAfterRender(status, caught, config.dev));
+      status = responseStatus(event, statusAfterRender(status, caught, event));
       if (isHead) {
         await reader.cancel();
         return new Response(null, { status, headers });
@@ -608,13 +612,16 @@ export async function renderPage(rt: PageRuntime, event: EventState): Promise<Re
     }
     stopRender?.();
     // Without a stream the whole render is the shell: its first caught error decides the status.
-    status = responseStatus(event, statusAfterRender(status, caught, config.dev));
+    status = responseStatus(event, statusAfterRender(status, caught, event));
     commitResponse(event);
     applyPageHead();
     const { prefix, suffix } = shellFor(head.html(), portals.html());
-    const html = prefix + rendered.html + dataBlock(config.renderId, rendered.data) + suffix;
-    headers.set("content-length", String(encoder.encode(html).byteLength));
-    return markOwnedResponse(new Response(isHead ? null : html, { status, headers }), event);
+    // Encoded once: the bytes that are counted are the bytes that are sent.
+    const bytes = encoder.encode(
+      prefix + rendered.html + dataBlock(config.renderId, rendered.data) + suffix,
+    );
+    headers.set("content-length", String(bytes.byteLength));
+    return markOwnedResponse(new Response(isHead ? null : bytes, { status, headers }), event);
   } finally {
     if (!transferred) dispose();
   }

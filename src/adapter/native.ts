@@ -12,6 +12,7 @@ import {
 import { hostCheckOf } from "../server/host-policy";
 import { platformHost } from "../server/platform";
 import type { AssetDecision, Handler } from "../server/types";
+import { mergeVary } from "../server/vary";
 import { pageKeyOf, type StaticPage } from "../shared/static-page";
 
 /**
@@ -290,7 +291,10 @@ async function staticFor(
       : "public, max-age=0, must-revalidate",
   });
   if (page?.mode === "static") {
-    for (const [name, value] of page.headers) headers.set(name, value);
+    for (const [name, value] of page.headers) {
+      if (name.toLowerCase() === "vary") mergeVary(headers, value);
+      else headers.set(name, value);
+    }
     if (new URL(request.url).protocol === "https:") {
       for (const [name, value] of page.httpsHeaders) headers.set(name, value);
     }
@@ -298,7 +302,9 @@ async function staticFor(
   // The headers the gate's middleware set go out last: they win over the defaults and the page's policy.
   if (decision?.kind === "serve") {
     for (const [name, value] of decision.headers) {
-      if (name !== "set-cookie") headers.set(name, value);
+      // What the middleware varies on is added to what the file varies on, never put in its place.
+      if (name === "vary") mergeVary(headers, value);
+      else if (name !== "set-cookie") headers.set(name, value);
     }
     for (const cookie of decision.headers.getSetCookie()) headers.append("set-cookie", cookie);
   }

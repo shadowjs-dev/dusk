@@ -1,4 +1,4 @@
-import { createReadStream, type Stats } from "node:fs";
+import { createReadStream, type Stats, statSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { resolve, sep } from "node:path";
@@ -303,13 +303,17 @@ export function createStaticServer(options: StaticOptions): StaticServer {
       const path = resolve(root, relative);
       if (!inside(path, root)) return { kind: "bad" };
       let real: string;
-      let stats: Stats;
+      let stats: Stats | undefined;
       try {
+        // Most requests are not for a file. The kernel answers for a path that does not exist from its cache, in less
+        // time than it takes to hand the question to the thread pool and to build the error that says no.
+        stats = statSync(path, { throwIfNoEntry: false });
+        if (stats === undefined) continue;
         real = await realpath(path);
-        stats = await stat(real);
+        // Without a link in the path it is the same file, already asked about.
+        if (real !== path) stats = await stat(real);
       } catch (error) {
-        const code =
-          typeof error === "object" && error !== null ? Reflect.get(error, "code") : undefined;
+        const code = (error as NodeJS.ErrnoException | null)?.code;
         if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP" || code === "ENAMETOOLONG")
           continue;
         throw error;
@@ -368,14 +372,13 @@ export function createStaticServer(options: StaticOptions): StaticServer {
     page: StaticPage | undefined,
     extra: Headers | undefined,
   ): Promise<void> {
-    const head = (req.method ?? "GET") === "HEAD";
+    const head = req.method === "HEAD";
     const type = contentTypeOf(file.relative);
-    const accept =
-      typeof req.headers["accept-encoding"] === "string"
-        ? req.headers["accept-encoding"]
-        : undefined;
-    const compressible = context.compressor?.compressible ?? isCompressible;
-    const encoding = compressible(type) ? negotiateEncoding(accept) : undefined;
+    const { compressor } = context;
+    const compressible = compressor?.compressible ?? isCompressible;
+    const encoding = compressible(type)
+      ? negotiateEncoding(req.headers["accept-encoding"])
+      : undefined;
 
     // A precompressed sibling wins over compressing on the fly.
     let source = {
@@ -389,8 +392,7 @@ export function createStaticServer(options: StaticOptions): StaticServer {
         const sibling = await stat(file.path + suffix);
         if (sibling.isFile()) source = { path: file.path + suffix, stats: sibling, encoding };
       } catch (error) {
-        const code =
-          typeof error === "object" && error !== null ? Reflect.get(error, "code") : undefined;
+        const code = (error as NodeJS.ErrnoException | null)?.code;
         if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
       }
     }
@@ -409,7 +411,7 @@ export function createStaticServer(options: StaticOptions): StaticServer {
     // A prerendered page is an HTML document like any other: it gets the handler's default framing and referrer
     // headers too (no HSTS: that depends on the scheme the handler knows and this server does not).
     for (const [name, value] of secureHeaderEntries(undefined, false)) {
-      if (headers[name] === undefined) headers[name] = value;
+      headers[name] ??= value;
     }
     // The app's policy for this page (its security headers, nonce-free CSP and header rules), which wins over the defaults.
     if (page?.mode === "static") {
@@ -424,12 +426,14 @@ export function createStaticServer(options: StaticOptions): StaticServer {
       const cookies = extra.getSetCookie();
       if (cookies.length > 0) headers["set-cookie"] = cookies;
     }
-    if (compressible(type)) headers["vary"] = "Accept-Encoding";
+    if (compressible(type)) {
+      // Next to what the page or the middleware already varies on, never in its place.
+      headers["vary"] = [headers["vary"] ?? [], "Accept-Encoding"].flat().join();
+    }
     if (source.encoding !== undefined) headers["content-encoding"] = source.encoding;
 
     // A file with no precompressed copy is compressed on the fly when it is big enough: that copy has a tag of its own, and
     // a client that was sent it asks with it, so the 304 check below knows both tags.
-    const compressor = context.compressor;
     const dynamicTag =
       compressor !== undefined &&
       encoding !== undefined &&
@@ -449,7 +453,7 @@ export function createStaticServer(options: StaticOptions): StaticServer {
       typeof ifNoneMatch === "string"
         ? matched !== undefined
         : typeof ifModifiedSince === "string" &&
-          Math.floor(file.stats.mtimeMs / 1000) <= Math.floor(Date.parse(ifModifiedSince) / 1000);
+          Math.floor(file.stats.mtimeMs / 1000) <= Date.parse(ifModifiedSince) / 1000;
     if (notModified) {
       if (matched !== undefined) headers["etag"] = matched;
       res.writeHead(304, headers);
@@ -459,7 +463,6 @@ export function createStaticServer(options: StaticOptions): StaticServer {
 
     const size = source.stats.size;
     // Ranges apply to the identity representation only.
-    let range: { start: number; end: number } | undefined;
     const selected =
       source.encoding === undefined
         ? selectRange(
@@ -476,7 +479,7 @@ export function createStaticServer(options: StaticOptions): StaticServer {
       res.end();
       return;
     }
-    if (selected !== null) range = selected;
+    const range = selected ?? undefined;
 
     // Compress on the fly when nothing precompressed exists, within the concurrency bound.
     const dynamic =

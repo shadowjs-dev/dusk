@@ -114,7 +114,18 @@ async function refuse(
   for (const cookie of headers.getSetCookie()) lines.push(`set-cookie: ${cookie}`);
   lines.push(`content-length: ${bytes.byteLength}`, "connection: close", "", "");
   socket.write(lines.join("\r\n"));
+  // What the client still sends is dropped: unread bytes would keep the end of its side from being seen.
+  endSocket(socket.resume(), bytes);
+}
+
+/** How long a peer has to close its side once this side is closed. */
+const LINGER_MS = 5_000;
+
+/** Ends a socket, and destroys it when the peer does not close its side: `http.Server` keeps sockets half-open. */
+function endSocket(socket: Duplex, bytes: Uint8Array = EMPTY_BYTES): void {
   socket.end(bytes);
+  const timer = setTimeout(() => socket.destroy(), LINGER_MS).unref();
+  socket.once("close", () => clearTimeout(timer));
 }
 
 /** The socket as the connection's sink: frames are written as they come; the end is the close. */
@@ -124,7 +135,7 @@ function sinkOf(socket: Duplex): WebSocketSink {
       if (!socket.destroyed) socket.write(bytes);
     },
     end() {
-      socket.end();
+      endSocket(socket);
     },
     buffered: () => socket.writableLength,
     destroy: () => socket.destroy(),
@@ -187,6 +198,7 @@ export async function answerUpgrade(
       "Upgrade: websocket",
       "Connection: Upgrade",
       `Sec-WebSocket-Accept: ${decision.headers["sec-websocket-accept"] ?? ""}`,
+      ...(decision.cookies ?? []).map((cookie) => `Set-Cookie: ${cookie}`),
       "",
       "",
     ];
@@ -194,7 +206,8 @@ export async function answerUpgrade(
     // From here the connection's own handler (below) owns errors.
     socket.removeListener("error", early);
     // Small frames are sent as they are written: Nagle's delay would add latency to every message.
-    if (socket instanceof Socket) socket.setNoDelay(true);
+    // The connection may stay silent from here on: its liveness is the ping's job.
+    if (socket instanceof Socket) socket.setNoDelay(true).setTimeout(0);
     context.sockets.add(socket);
     const input = decision.start(sinkOf(socket));
     socket.on("data", (chunk: Buffer) => {

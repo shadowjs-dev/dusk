@@ -12,6 +12,11 @@ export interface SessionRecord {
   readonly rotatedAt: number;
   /** When the session was last seen. */
   readonly lastSeenAt: number;
+  /**
+   * On the copy a rotation leaves under the old id for its grace period: the id that replaced it, so a sign-out by a
+   * request that still holds the old id ends the session under both. A store keeps it with the rest of the record.
+   */
+  readonly successor?: string;
 }
 
 /**
@@ -195,20 +200,20 @@ interface Working {
   readonly cookie: string;
   id: string;
   readonly data: Map<string, unknown>;
-  readonly isNew: boolean;
   readonly createdAt: number;
   rotatedAt: number;
-  lastSeenAt: number;
-  /** Id to keep alive briefly after a timed rotation (requests already in flight). */
-  previousId: string | undefined;
-  /** True after `regenerate()`: the loaded id is deleted at once, so a fixated id is useless. */
-  retireLoaded: boolean;
-  /** True once the id was regenerated during this request (by `regenerate()` or `signIn()`). */
+  readonly lastSeenAt: number;
+  /**
+   * True once the id was regenerated during this request (by `regenerate()` or `signIn()`): the loaded id is deleted at
+   * once, so a fixated id is useless. After a timed rotation it stays alive briefly, for requests already in flight.
+   */
   regenerated: boolean;
   /** The first identity key this request wrote that the session did not hold before. */
   identityKey: string | undefined;
+  /** True when there is something to save besides a timed rotation, which shows as an `id` other than `loadedId`. */
   dirty: boolean;
   destroyed: boolean;
+  /** The id the request came with; undefined for a new session. */
   readonly loadedId: string | undefined;
 }
 
@@ -229,10 +234,8 @@ interface Working {
  */
 export function createSessionManager(options: SessionOptions): SessionManager {
   const signer = createCookieSigner(options.secrets);
-  const store =
-    options.store ??
-    createMemorySessionStore(options.now === undefined ? {} : { now: options.now });
   const now = options.now ?? Date.now;
+  const store = options.store ?? createMemorySessionStore({ now });
   const warn = options.onWarning ?? ((message: string) => console.warn(`[dusk] ${message}`));
   // The default name depends on how the cookie will be written, which the request decides (`Secure` is
   // off for development over plain http on localhost); the same request reads and writes one name.
@@ -247,12 +250,12 @@ export function createSessionManager(options: SessionOptions): SessionManager {
   const absolute = options.absoluteTimeoutSeconds ?? 7 * 24 * 3600;
   const rotateAfter = options.rotateAfterSeconds ?? 900;
   const grace = options.rotationGraceSeconds ?? 10;
-  for (const [label, value] of [
-    ["idleTimeoutSeconds", idle],
-    ["absoluteTimeoutSeconds", absolute],
-    ["rotateAfterSeconds", rotateAfter],
-    ["rotationGraceSeconds", grace],
-  ] as const) {
+  for (const [label, value] of Object.entries({
+    idleTimeoutSeconds: idle,
+    absoluteTimeoutSeconds: absolute,
+    rotateAfterSeconds: rotateAfter,
+    rotationGraceSeconds: grace,
+  })) {
     if (!Number.isInteger(value) || value < 1)
       throw new RangeError(`${label} must be a positive integer.`);
   }
@@ -263,48 +266,32 @@ export function createSessionManager(options: SessionOptions): SessionManager {
     const raw = event.cookies.get(name);
     const id = raw === undefined ? undefined : await signer.unsign(name, raw);
     const time = now();
-    if (id !== undefined) {
-      const record = await store.get(id);
-      if (record !== undefined) {
-        const expired =
-          time - record.createdAt >= absolute * 1000 || time - record.lastSeenAt >= idle * 1000;
-        if (expired) await store.delete(id);
-        else {
-          const rotate = time - record.rotatedAt >= rotateAfter * 1000;
-          return {
-            cookie: name,
-            id: rotate ? randomToken(24) : id,
-            data: new Map(Object.entries(record.data)),
-            isNew: false,
-            createdAt: record.createdAt,
-            rotatedAt: rotate ? time : record.rotatedAt,
-            lastSeenAt: time,
-            previousId: rotate ? id : undefined,
-            retireLoaded: false,
-            regenerated: false,
-            identityKey: undefined,
-            dirty: rotate || time - record.lastSeenAt > (idle * 1000) / 4,
-            destroyed: false,
-            loadedId: id,
-          };
-        }
-      }
+    let record = id === undefined ? undefined : await store.get(id);
+    if (
+      id !== undefined &&
+      record !== undefined &&
+      (time - record.createdAt >= absolute * 1000 ||
+        time - record.lastSeenAt >= idle * 1000 ||
+        // The copy a rotation left is only as alive as the session it stands for, which may have ended under its new id.
+        (record.successor !== undefined && (await store.get(record.successor)) === undefined))
+    ) {
+      await store.delete(id);
+      record = undefined;
     }
+    const { createdAt = time, rotatedAt = time, lastSeenAt = time, data = {} } = record ?? {};
+    const rotate = time - rotatedAt >= rotateAfter * 1000;
     return {
       cookie: name,
-      id: randomToken(24),
-      data: new Map(),
-      isNew: true,
-      createdAt: time,
-      rotatedAt: time,
+      id: id === undefined || record === undefined || rotate ? randomToken(24) : id,
+      data: new Map(Object.entries(data)),
+      createdAt,
+      rotatedAt: rotate ? time : rotatedAt,
       lastSeenAt: time,
-      previousId: undefined,
-      retireLoaded: false,
       regenerated: false,
       identityKey: undefined,
-      dirty: false,
+      dirty: !rotate && time - lastSeenAt > idle * 250,
       destroyed: false,
-      loadedId: undefined,
+      loadedId: record === undefined ? undefined : id,
     };
   };
 
@@ -313,7 +300,7 @@ export function createSessionManager(options: SessionOptions): SessionManager {
       return working.id;
     },
     get isNew() {
-      return working.isNew;
+      return working.loadedId === undefined;
     },
     get: <T = unknown>(entry: string): T | undefined => working.data.get(entry) as T | undefined,
     set(entry, value) {
@@ -337,8 +324,6 @@ export function createSessionManager(options: SessionOptions): SessionManager {
     },
     regenerate() {
       // No grace copy here: whoever held the old id (a fixated one) must not reach the new data.
-      working.previousId = undefined;
-      working.retireLoaded = working.loadedId !== undefined;
       working.regenerated = true;
       working.id = randomToken(24);
       working.rotatedAt = now();
@@ -350,11 +335,22 @@ export function createSessionManager(options: SessionOptions): SessionManager {
   });
 
   const session = async (event: RequestEvent): Promise<Working> => {
-    const existing = event.tryGet(key);
-    if (existing !== undefined) return existing;
-    const created = load(event);
-    event.set(key, created);
-    return created;
+    let working = event.tryGet(key);
+    if (working === undefined) {
+      working = load(event);
+      event.set(key, working);
+    }
+    return working;
+  };
+
+  /** Deletes a session under an id and under every id that replaced it since the request read it. */
+  const end = async (first: string | undefined): Promise<void> => {
+    let id = first;
+    while (id !== undefined) {
+      const next: string | undefined = (await store.get(id))?.successor;
+      await store.delete(id);
+      id = next;
+    }
   };
 
   const commit = async (event: RequestEvent, working: Working): Promise<void> => {
@@ -371,37 +367,66 @@ export function createSessionManager(options: SessionOptions): SessionManager {
         `session.set(${JSON.stringify(working.identityKey)}) wrote an identity on a session whose id was not regenerated in this request: an id planted before the sign-in would stay valid (session fixation). Sign in with signIn(session, { ${working.identityKey}: … }) or call session.regenerate() first.`,
       );
     }
+    const loaded = working.loadedId;
     if (working.destroyed) {
-      if (working.loadedId !== undefined) await store.delete(working.loadedId);
-      if (working.id !== working.loadedId) await store.delete(working.id);
+      await end(loaded);
+      if (working.id !== loaded) await end(working.id);
       if (event.cookies.get(name) !== undefined) {
-        event.cookies.delete(name, { ...(options.cookie ?? {}) });
+        event.cookies.delete(name, { ...options.cookie });
       }
       return;
     }
-    const idChanged = working.loadedId !== undefined && working.loadedId !== working.id;
+    // The id differs from the one the request came with: a new session, a rotation or `regenerate()`.
+    const idChanged = loaded !== working.id;
     // A brand-new session without data is not worth a cookie or a store entry.
-    if (!working.dirty && !(working.isNew && working.data.size > 0) && !idChanged) return;
+    if (!working.dirty && (loaded === undefined || !idChanged)) return;
+    let { rotatedAt } = working;
+    // What the copy under the loaded id gets: the id that replaced it, and how long it still works.
+    let successor: string | undefined;
+    let left = grace;
+    let save = true;
+    if (loaded !== undefined && !working.regenerated) {
+      const stored = await store.get(loaded);
+      // Another request ended the session while this one ran (a sign-out, or a rotation whose grace is over): writing the
+      // record back would make an id valid again that was meant to be dead. A sign-in here made its own id, so it stands.
+      if (stored === undefined) return;
+      successor = stored.successor;
+      if (successor !== undefined) {
+        // Another request replaced the id while this one ran.
+        const current = await store.get(successor);
+        if (current?.successor !== undefined || current === undefined) return;
+        rotatedAt = stored.rotatedAt;
+        // A write under the old id does not start a new grace period.
+        left -= Math.floor((now() - rotatedAt) / 1000);
+        if (idChanged) {
+          // This one was due to rotate as well: both go on under the first new id, so no second one is left behind.
+          working.id = successor;
+          save = working.dirty;
+        }
+      } else if (idChanged) successor = working.id;
+    }
     const record: SessionRecord = {
       data: Object.fromEntries(working.data),
       createdAt: working.createdAt,
-      rotatedAt: working.rotatedAt,
+      rotatedAt,
       lastSeenAt: working.lastSeenAt,
     };
     const remaining = Math.max(
       1,
       Math.floor(absolute - (working.lastSeenAt - working.createdAt) / 1000),
     );
-    await store.set(working.id, record, Math.min(idle, remaining));
-    if (working.previousId !== undefined && working.previousId !== working.id) {
-      await store.set(working.previousId, record, grace);
+    if (save) {
+      if (idChanged || successor === undefined) {
+        await store.set(working.id, record, Math.min(idle, remaining));
+      }
+      if (loaded !== undefined && successor !== undefined) {
+        await store.set(loaded, { ...record, successor }, Math.max(1, left));
+      }
     }
-    if (working.retireLoaded && working.loadedId !== undefined && working.loadedId !== working.id) {
-      await store.delete(working.loadedId);
-    }
-    if (idChanged || working.isNew) {
+    if (working.regenerated) await end(loaded);
+    if (idChanged) {
       const signed = await signer.sign(name, working.id);
-      event.cookies.set(name, signed, { ...(options.cookie ?? {}), maxAge: remaining });
+      event.cookies.set(name, signed, { ...options.cookie, maxAge: remaining });
     }
   };
 

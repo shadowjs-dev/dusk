@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.4.0
+
+### Security
+
+- Sessions: a request that was still running when the session was destroyed (a sign-out in another tab) no longer writes the session back to the store. `SessionStore.get` is called once more before a changed session is saved.
+- Sessions: a timed rotation keeps the old id working for `rotationGraceSeconds`, and that copy now names the new id (the optional `successor` of `SessionRecord`; a store must keep every field of the record). A sign-out or a `regenerate()` under either id ends the session under both, a write under the old id does not start a new grace period, and two requests that rotate at the same moment go on under one new id instead of leaving a second one valid.
+- `createOidcClient`: `signOut` ends the session when the provider cannot be reached. A failed discovery stopped it and left the user signed in; the error goes to `report`, and the provider's part of the sign-out is left out.
+- Static files behind `runMiddlewareForStaticFiles`: a `Vary` header set by the middleware is kept next to `Accept-Encoding` on Node, Bun, Deno and Cloudflare. It was replaced on Node, so a shared cache could give one visitor's copy to another.
+- Page cache: a request whose `Cookie` header has parts the cookie parser leaves out (a name that is not a token, more than 50 cookies, more than 8 KB) is rendered for that request only. A page that read the raw header could be stored for everyone.
+- Page cache: requests that waited for one render each got its answer, even when it set a cookie for its own visitor or was made for other values of the headers in its `Vary`. A request now gets such an answer only when it may share it, and renders its own otherwise.
+
+### Changed
+
+- The WebSocket code of `serve()` loads with the first upgrade.
+- Less memory allocated for each production request. `_middleware` modules, the API middleware chain and the route rules are loaded once instead of through an `import()` per request, and a buffered page or a server function answer is encoded once. In dev, middleware is still loaded for every request.
+- `serve()` sends a response whose body is complete (an API answer, a page with nothing left to stream) in one write with its `Content-Length`, instead of the headers first and the body as chunks. A body that is still being made gets its headers in the next turn of the event loop, as before. A complete body of up to 16 KB is compressed in one call instead of through a stream.
+- A typed server function stream keeps nothing per item it has sent (about 300 bytes each before).
+- `serve()` asks the file system once, without the thread pool, before it treats a request as one for a file.
+
+### Fixed
+
+- `createOidcClient`: a token refresh that several requests share is no longer canceled when the request that started it is, which could lose a rotated refresh token and sign the user out.
+- The build no longer hangs on a client module that uses one variable name for `import.meta.env` in one function and for `process.env` in another.
+- `serve()` reported a compressed response whose body failed part way twice to `onError`; it is reported once.
+- A build on a newer Rolldown (Vite 8.3.7 and later, or a fresh install of an older Vite 8.3) no longer writes the path of each module into unminified output. The paths held the folder names of the build machine, and gave the same sources different file hashes in different folders.
+- `revalidateTag` and `revalidatePath`: a request that comes after the purge no longer gets a page, or a `cacheData` value, from a run that began before it, and an entry that was being written during the purge is not kept. The data cache is purged before the pages made from it.
+- `cacheData` and `cachedFetch` cache a call whose key is longer than 512 characters, under its digest. Such a call ran every time.
+- `createKeyValueCacheStore` lists an entry under its tags again once it is written, so a purge that ran at the same moment cannot leave it out of reach.
+- A cached page behind a rewrite is rendered as the path the visitor asked for, each path has its own entry, and a rewrite to a private route is no longer a 404.
+- An `AbortError` of the app's own (a time limit on a `fetch`) is reported and answered with 500. It was a silent 499, which is now only for a request that was canceled.
+- A server function with `singleFlight` runs the loaders of the page in the page's own event, and sends the cookies that the page's middleware and loaders set.
+- WebSocket: the cookies set by the middleware and the `upgrade` hook go out with the 101 on Node, Bun and Cloudflare. They were dropped.
+- `serve()` disconnects a client that does not close its side within 5 seconds of a refused upgrade or the end of a WebSocket. Such connections stayed open.
+- `serve()` releases the body of an answer that comes after the client left, and reads past a request body the handler left unread, so the next request on the connection is not blocked.
+- A body that fails while it is released unread (`HEAD`, a 304, an answer after the time limit) is reported. It could end the process, or turn a `HEAD` request into a 500. The body of an answer that comes after the time limit is released.
+- `security.requestId`: a function that throws is reported, and the answer keeps the request's own id.
+
 ## 1.3.0
 
 ### Changed

@@ -1,4 +1,9 @@
-import { createMemoryHistory, createRouter, type HydrationData } from "@shadow-js/router";
+import {
+  createMemoryHistory,
+  createRouter,
+  type HydrationData,
+  type Router,
+} from "@shadow-js/router";
 import { deserialize, serialize } from "@shadow-js/web/server";
 import { base64UrlDecode } from "../internal/encoding";
 import { HttpError } from "../internal/http-error";
@@ -80,7 +85,7 @@ function failureOf(rt: RpcRuntime, event: EventState, thrown: unknown): Failure 
     // A blocked target is a bug in the app (or an open-redirect attempt): report it, answer 500.
     error = to;
   }
-  const description = describeError(error, event.dev);
+  const description = describeError(error, event);
   if (description.report) rt.report(error, "rpc", event);
   return {
     envelope: { ok: false, error: errorBody(description, event.id) },
@@ -201,7 +206,7 @@ async function formResponse(
       });
     }
     const reported = to === undefined ? error : to;
-    const description = describeError(reported, event.dev);
+    const description = describeError(reported, event);
     if (description.report) rt.report(reported, "rpc", event);
     if (await carry({ submission: { key, status: "error", error: wireErrorOf(description) } })) {
       return backResponse(rt, event, headers);
@@ -270,25 +275,27 @@ export async function revalidatedFor(
   });
   // The identity the app-wide middleware worked out for the mutation (the page's middleware and loaders read it).
   page.inheritFrom(event);
-  const router = createRouter({
-    routes,
-    // The same router features as a page render of these routes (see `PageRuntime.routerFeatures`).
-    features: rt.routerFeatures ?? [],
-    history: createMemoryHistory({ initialEntries: [raw] }),
-    base: rt.config.base,
-    trailingSlash: rt.config.trailingSlash,
-    caseSensitive: rt.config.manifest.caseSensitive === true,
-    // The location is the one the browser shows: a private route is not part of it.
-    visibility: "public",
-    context: { event: page },
-    maxRedirects: 1,
-    onError: (error) => rt.report(error, "loader", page),
-  });
+  let router: Router | undefined;
   try {
     let data: HydrationData | undefined;
     let reached = false;
     const loaders = async (): Promise<Response> => {
       reached = true;
+      // Made here, behind the page's middleware and in the page's event: a router starts its first load at once.
+      router = createRouter({
+        routes,
+        // The same router features as a page render of these routes (see `PageRuntime.routerFeatures`).
+        features: rt.routerFeatures ?? [],
+        history: createMemoryHistory({ initialEntries: [raw] }),
+        base: rt.config.base,
+        trailingSlash: rt.config.trailingSlash,
+        caseSensitive: rt.config.manifest.caseSensitive === true,
+        // The location is the one the browser shows: a private route is not part of it.
+        visibility: "public",
+        context: { event: page },
+        maxRedirects: 1,
+        onError: (error) => rt.report(error, "loader", page),
+      });
       const outcome = await router.ready();
       if (outcome.kind === "success") data = router.dehydrate();
       return new Response(null, { status: 204 });
@@ -307,6 +314,7 @@ export async function revalidatedFor(
             url.pathname,
             page,
             loaders,
+            rt.config.dev,
           );
     const answered = await runWithEvent(page, guarded, rt.config.asyncContext);
     // A middleware that answered itself (a refusal, a redirect) did not let the visitor in: nothing is sent, and the
@@ -317,11 +325,14 @@ export async function revalidatedFor(
       : undefined;
   } catch (error) {
     // A refusal or a redirect thrown by the middleware is an answer, not a fault.
-    if (!isRedirect(error) && describeError(error, event.dev).report)
-      rt.report(error, "rpc", event);
+    if (!isRedirect(error) && describeError(error, event).report) rt.report(error, "rpc", event);
     return undefined;
   } finally {
-    router.dispose();
+    // The page's middleware and loaders may have set cookies on its response headers (its jar is the mutation's own). They
+    // go out whatever became of the page: a session they renewed is renewed on the server already.
+    for (const line of page.responseHeaders.getSetCookie())
+      event.responseHeaders.append("set-cookie", line);
+    router?.dispose();
   }
 }
 
@@ -358,7 +369,7 @@ export async function handleRpc(
   } catch (error) {
     rt.report(error, "rpc", event);
     return envelopeResponse(
-      { ok: false, error: errorBody(describeError(new Error("load failed"), false), event.id) },
+      { ok: false, error: errorBody(describeError(new Error("load failed")), event.id) },
       500,
     );
   }
@@ -421,7 +432,9 @@ export async function handleRpc(
     const body = serialize(
       revalidated === undefined ? { ok: true, value } : { ok: true, value, revalidated },
     );
-    if (encoder.encode(body).byteLength > rt.config.rpc.maxResponseBytes) {
+    // The bytes that are counted are the bytes that are sent.
+    const bytes = encoder.encode(body);
+    if (bytes.byteLength > rt.config.rpc.maxResponseBytes) {
       throw new Error("SERVER_FN_RESPONSE_TOO_LARGE");
     }
     const headers = new Headers({
@@ -440,7 +453,7 @@ export async function handleRpc(
     );
     headers.set("cache-control", control.value);
     if (control.vary !== undefined) headers.set("vary", control.vary);
-    return new Response(body, { status: 200, headers });
+    return new Response(bytes, { status: 200, headers });
   } catch (error) {
     return classic ? await formResponse(rt, event, { error }, id) : rpcFailure(rt, event, error);
   }
@@ -483,7 +496,7 @@ async function runBatchCall(
     return {
       envelope: {
         ok: false,
-        error: errorBody(describeError(new Error("load failed"), false), event.id),
+        error: errorBody(describeError(new Error("load failed")), event.id),
       },
       ...none,
     };

@@ -118,6 +118,11 @@ export interface Compressor {
   open(
     encoding: Encoding,
   ): { readonly stream: Transform; flush(): void; release(): void } | undefined;
+  /**
+   * Compresses bytes that are all there, at once: for a small body, where a stream costs more than the work.
+   * `undefined` when the concurrency bound is reached, like {@link open}.
+   */
+  compress(encoding: Encoding, bytes: Uint8Array): Uint8Array | undefined;
   /** Compressions running now. */
   readonly active: number;
 }
@@ -194,6 +199,10 @@ export function createCompressor(options: CompressOptions = {}): Compressor {
   if (filter !== undefined && typeof filter !== "function")
     throw new TypeError("serve: compress.filter must be a function.");
   const compressible = options.types === undefined ? isCompressible : matcherOf(options.types);
+  const brotli = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality } };
+  const zstd =
+    level === undefined ? {} : { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } };
+  const gzip = { level: gzipLevel };
   let active = 0;
   return {
     minBytes,
@@ -209,6 +218,11 @@ export function createCompressor(options: CompressOptions = {}): Compressor {
         return false;
       }
     },
+    compress(encoding, bytes) {
+      if (active >= maxConcurrent) return undefined;
+      if (encoding === "br") return zlib.brotliCompressSync(bytes, brotli);
+      return encoding === "zstd" ? zlib.zstdCompressSync(bytes, zstd) : zlib.gzipSync(bytes, gzip);
+    },
     get active() {
       return active;
     },
@@ -218,27 +232,15 @@ export function createCompressor(options: CompressOptions = {}): Compressor {
       let released = false;
       const stream: Transform & { flush(mode?: number, callback?: () => void): void } =
         encoding === "br"
-          ? zlib.createBrotliCompress({
-              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality },
-            })
+          ? zlib.createBrotliCompress(brotli)
           : encoding === "zstd"
-            ? zlib.createZstdCompress(
-                level === undefined
-                  ? {}
-                  : { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } },
-              )
-            : zlib.createGzip({ level: gzipLevel });
+            ? zlib.createZstdCompress(zstd)
+            : zlib.createGzip(gzip);
       return {
         stream,
         // Without a flush, a streamed page would sit in the compressor's buffer until it is full.
-        flush: () =>
-          stream.flush(
-            encoding === "br"
-              ? zlib.constants.BROTLI_OPERATION_FLUSH
-              : encoding === "zstd"
-                ? zlib.constants.ZSTD_e_flush
-                : zlib.constants.Z_SYNC_FLUSH,
-          ),
+        // The default of a brotli and a zstd stream is a plain flush; gzip's is a full one, which costs compression.
+        flush: () => stream.flush(encoding === "gzip" ? zlib.constants.Z_SYNC_FLUSH : undefined),
         release: () => {
           if (released) return;
           released = true;

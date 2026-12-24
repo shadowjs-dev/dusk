@@ -212,6 +212,8 @@ export function createKeyValueCacheStore(
         JSON.stringify(entry),
         pxExpire === undefined ? undefined : { pxExpire },
       );
+      // Listed again: `tags()` drops a key whose entry is not there, and it may have run before the entry was.
+      await Promise.all([...next].map((tag) => client.sAdd(tagKey(tag), key)));
     },
     async delete(key) {
       const text = await client.get(entryKey(key));

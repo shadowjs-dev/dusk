@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { isOidcError, OidcError, type OidcUser, requireUser } from "../../src/auth/index";
 import { all, any, HttpError, isHttpError, isRedirect } from "../../src/server/index";
 import { createTestEvent } from "../../src/testing/index";
+import { deferred } from "../support/deferred";
 import { type App, startApp } from "./support/app";
 
 const apps: App[] = [];
@@ -91,6 +92,61 @@ describe("several sign-ins at once", () => {
     expect(out.status).toBe(303);
     expect(out.headers.get("location")).toBe("/signed-out");
     expect((await a.client.get("/me")).status).toBe(401);
+  });
+
+  it("[DUSK-AUTH-SESSION-06b] a provider that is down does not keep the user signed in: the session ends here", async () => {
+    const reported: unknown[] = [];
+    const a = await app({
+      client: { discoverySeconds: 1, report: (error: unknown) => reported.push(error) },
+    });
+    await a.signIn();
+    a.clock.t += 2000;
+    a.idp.hooks.discoveryIssuer = "https://down.example";
+    const out = await a.client.post("/auth/logout");
+    expect(out.status).toBe(303);
+    expect(out.headers.get("location")).toBe("/signed-out");
+    expect((await a.client.get("/me")).status).toBe(401);
+    expect(reported.map((error) => isOidcError(error) && error.code)).toEqual([
+      "OIDC_DISCOVERY_FAILED",
+    ]);
+  });
+
+  it("[DUSK-AUTH-SESSION-06c] a request that is canceled does not cancel the token refresh other requests share", async () => {
+    const asked = deferred<void>();
+    const answer = deferred<void>();
+    const a = await app({
+      client: {
+        fetch: async (input, init) => {
+          if (!String(init?.body ?? "").includes("grant_type=refresh_token")) {
+            return fetch(input, init);
+          }
+          // The provider has taken the old refresh token; its answer is still on the way.
+          const { signal, ...rest } = init ?? {};
+          const response = await fetch(input, rest);
+          asked.resolve();
+          await answer.promise;
+          signal?.throwIfAborted();
+          return response;
+        },
+      },
+    });
+    await a.signIn();
+    const leaving = new AbortController();
+    const first = a.client.post("/auth/token", { signal: leaving.signal }).then(
+      () => undefined,
+      () => undefined,
+    );
+    await asked.promise;
+    const second = a.client.post("/auth/token");
+    leaving.abort();
+    answer.resolve();
+    expect((await second).status).toBe(200);
+    await first;
+    expect(
+      a.idp.stats.tokenRequests.filter((r) => r.params.get("grant_type") === "refresh_token"),
+    ).toHaveLength(1);
+    // The rotated refresh token is the one in the session.
+    expect((await a.client.post("/auth/token")).status).toBe(200);
   });
 
   it("[DUSK-AUTH-SESSION-07] a post-logout address on another site is refused", async () => {

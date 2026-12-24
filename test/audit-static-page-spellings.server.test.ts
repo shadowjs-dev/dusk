@@ -91,6 +91,10 @@ describe("audit: a handler-rendered prerendered page is never read from its file
       },
       pages,
     });
+    // A page of the handler never waits for the folder, which is looked up once at the start. A path that is not a page
+    // does, so the lookup is over before the folder is deleted.
+    const other = await fetchFn(new Request("http://localhost/not-a-page"), undefined);
+    expect(await other.text()).toBe("from the handler");
     const seen: Record<string, string> = {};
     for (const path of SPELLINGS) {
       seen[path] = await (await fetchFn(new Request(`http://localhost${path}`), undefined)).text();

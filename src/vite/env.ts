@@ -99,13 +99,15 @@ export function findForbiddenEnvReads(
   const parsed = parseModule(code, file);
   const aliases = envAliases(parsed.program);
   const found: EnvViolation[] = [];
-  const report = (node: AstNode, root: EnvRoot, key: EnvKey): void => {
+  // `roots` is what the object of the read may be: more than one when a name stands for both in different functions.
+  const report = (node: AstNode, roots: readonly EnvRoot[], key: EnvKey): void => {
+    if (roots.length === 0) return;
     if (key.dynamic) {
       const text = key.node === undefined ? "" : code.slice(key.node.start, key.node.end);
       const { line, column } = lineColumn(code, node.start);
       found.push({
         name: "",
-        expression: `${root}[${text}]`,
+        expression: `${roots[0]}[${text}]`,
         dynamic: true,
         line,
         column,
@@ -113,11 +115,15 @@ export function findForbiddenEnvReads(
       });
       return;
     }
-    if (ALLOWED[root].has(key.name) || isPublicName(key.name, prefixes, declared)) return;
+    if (
+      roots.some((one) => ALLOWED[one].has(key.name)) ||
+      isPublicName(key.name, prefixes, declared)
+    )
+      return;
     const { line, column } = lineColumn(code, node.start);
     found.push({
       name: key.name,
-      expression: `${root}.${key.name}`,
+      expression: `${roots[0]}.${key.name}`,
       dynamic: false,
       line,
       column,
@@ -126,19 +132,16 @@ export function findForbiddenEnvReads(
   };
   walkTree(parsed.program, (node) => {
     if (node.type === "MemberExpression") {
-      const root = envRootOf(node["object"], aliases);
-      if (root !== undefined)
-        report(node, root, keyOf(node["property"], node["computed"] === true));
+      const key = keyOf(node["property"], node["computed"] === true);
+      report(node, envRootsOf(node["object"], aliases), key);
       return undefined;
     }
     if (node.type === "VariableDeclarator") {
-      const root = envRootOf(node["init"], aliases);
-      if (root !== undefined) reportPattern(node["id"], root, report);
+      reportPattern(node["id"], envRootsOf(node["init"], aliases), report);
       return undefined;
     }
     if (node.type === "AssignmentExpression" && node["operator"] === "=") {
-      const root = envRootOf(node["right"], aliases);
-      if (root !== undefined) reportPattern(node["left"], root, report);
+      reportPattern(node["left"], envRootsOf(node["right"], aliases), report);
     }
     return undefined;
   });
@@ -147,6 +150,11 @@ export function findForbiddenEnvReads(
 
 /** Where an env object comes from: `import.meta.env` or `process.env`. */
 type EnvRoot = "import.meta.env" | "process.env";
+
+/** The names that stand for an env object, and which one: both, when the name is used for both. */
+type EnvAliases = ReadonlyMap<string, readonly EnvRoot[]>;
+
+const NO_ROOTS: readonly EnvRoot[] = [];
 
 /** A key of an env read: a literal name, or the node of a key whose value is only known at run time. */
 type EnvKey =
@@ -183,20 +191,20 @@ function unwrap(node: AstNode): AstNode {
  * The env object an expression denotes: `import.meta.env`, `process.env`, or a variable that holds one of them (found by
  * {@link envAliases}). Anything else is not an env object.
  */
-function envRootOf(value: unknown, aliases: ReadonlyMap<string, EnvRoot>): EnvRoot | undefined {
-  if (!isNode(value)) return undefined;
+function envRootsOf(value: unknown, aliases: EnvAliases): readonly EnvRoot[] {
+  if (!isNode(value)) return NO_ROOTS;
   const node = unwrap(value);
   if (node.type === "Identifier") {
-    return typeof node["name"] === "string" ? aliases.get(node["name"]) : undefined;
+    return (typeof node["name"] === "string" ? aliases.get(node["name"]) : undefined) ?? NO_ROOTS;
   }
-  if (node.type !== "MemberExpression" || node["computed"] === true) return undefined;
+  if (node.type !== "MemberExpression" || node["computed"] === true) return NO_ROOTS;
   const object = node["object"];
   const property = node["property"];
-  if (!isNode(object) || !isNode(property) || property.type !== "Identifier") return undefined;
-  if (property["name"] !== "env") return undefined;
-  if (object.type === "MetaProperty") return "import.meta.env";
-  if (object.type === "Identifier" && object["name"] === "process") return "process.env";
-  return undefined;
+  if (!isNode(object) || !isNode(property) || property.type !== "Identifier") return NO_ROOTS;
+  if (property["name"] !== "env") return NO_ROOTS;
+  if (object.type === "MetaProperty") return ["import.meta.env"];
+  if (object.type === "Identifier" && object["name"] === "process") return ["process.env"];
+  return NO_ROOTS;
 }
 
 /**
@@ -204,8 +212,8 @@ function envRootOf(value: unknown, aliases: ReadonlyMap<string, EnvRoot>): EnvRo
  * from one of those (a chain). Names only, with no scope: a name that holds an env object anywhere is treated as one
  * everywhere in the module, which can only add a check, never remove one.
  */
-function envAliases(program: AstNode): Map<string, EnvRoot> {
-  const aliases = new Map<string, EnvRoot>();
+function envAliases(program: AstNode): EnvAliases {
+  const aliases = new Map<string, readonly EnvRoot[]>();
   let changed = true;
   while (changed) {
     changed = false;
@@ -224,9 +232,11 @@ function envAliases(program: AstNode): Map<string, EnvRoot> {
       if (!isNode(target) || target.type !== "Identifier" || typeof target["name"] !== "string") {
         return undefined;
       }
-      const root = envRootOf(value, aliases);
-      if (root !== undefined && aliases.get(target["name"]) !== root) {
-        aliases.set(target["name"], root);
+      // A name only ever gains roots, so this ends: two functions may each call a different object `env`.
+      const known = aliases.get(target["name"]) ?? NO_ROOTS;
+      const added = envRootsOf(value, aliases).filter((root) => !known.includes(root));
+      if (added.length > 0) {
+        aliases.set(target["name"], [...known, ...added]);
         changed = true;
       }
       return undefined;
@@ -264,15 +274,15 @@ function keyOf(key: unknown, computed: boolean): EnvKey {
 /** Reports each key a destructuring pattern reads from an env object; a rest element reads no single name. */
 function reportPattern(
   pattern: unknown,
-  root: EnvRoot,
-  report: (node: AstNode, root: EnvRoot, key: EnvKey) => void,
+  roots: readonly EnvRoot[],
+  report: (node: AstNode, roots: readonly EnvRoot[], key: EnvKey) => void,
 ): void {
   if (!isNode(pattern) || pattern.type !== "ObjectPattern") return;
   const properties = pattern["properties"];
   if (!Array.isArray(properties)) return;
   for (const property of properties) {
     if (!isNode(property) || property.type !== "Property") continue;
-    report(property, root, keyOf(property["key"], property["computed"] === true));
+    report(property, roots, keyOf(property["key"], property["computed"] === true));
   }
 }
 

@@ -87,31 +87,40 @@ function notAList(where: string): TypeError {
   );
 }
 
+/** What a module's `load` resolved to, kept in production once it was a middleware list. */
+const loadedLists = /* @__PURE__ */ new WeakMap<MiddlewareModule, unknown>();
+
 /**
- * Loads a module's `middleware` export and checks it is an array of functions.
+ * Loads a module's `middleware` export and checks it is an array of functions. In production a list is loaded once; a
+ * load that fails, or resolves to something else, is tried again by the next request. In dev every request loads it, so
+ * an edit is picked up.
  * @internal
  */
 async function loadList(
   module: MiddlewareModule | undefined,
   where: string,
-): Promise<Middleware[]> {
+  dev: boolean,
+): Promise<readonly Middleware[]> {
   if (module === undefined) throw new TypeError(`${where}: no middleware module is registered.`);
-  const value = await module.load();
+  const known = dev ? undefined : loadedLists.get(module);
+  const value = known ?? (await module.load());
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== "function")) {
     throw notAList(where);
   }
-  return [...(value as readonly Middleware[])];
+  if (!dev && known === undefined) loadedLists.set(module, value);
+  return value as readonly Middleware[];
 }
 
 /** Loads the middleware of a list of folders, outermost first. @internal */
 export async function folderChain(
   manifest: RouteMiddlewareManifest,
   folders: readonly string[],
+  dev: boolean,
 ): Promise<Middleware[]> {
   const out: Middleware[] = [];
   for (const folder of folders) {
     const label = folder === "" ? "the routes folder" : `folder "${folder}"`;
-    out.push(...(await loadList(manifest.directories[folder], `_middleware in ${label}`)));
+    out.push(...(await loadList(manifest.directories[folder], `_middleware in ${label}`, dev)));
   }
   return out;
 }
@@ -143,6 +152,7 @@ export function hasPageMiddleware(
  *
  * @param manifest The middleware manifest, if any.
  * @param chain The matched route chain (outermost first).
+ * @param dev Whether the handler runs in dev, where modules are loaded for every request.
  * @returns The middleware to run; empty when none applies.
  * @throws TypeError when a registered module does not export a middleware list.
  * @internal
@@ -150,14 +160,15 @@ export function hasPageMiddleware(
 export async function pageMiddlewareFor(
   manifest: RouteMiddlewareManifest | undefined,
   chain: readonly MatchedRoute[],
+  dev: boolean,
 ): Promise<Middleware[]> {
   if (manifest === undefined || chain.length === 0) return [];
   const leaf = chain[chain.length - 1];
   const folders = leaf === undefined ? [] : (manifest.pages[leaf.id] ?? []);
-  const out = await folderChain(manifest, folders);
+  const out = await folderChain(manifest, folders, dev);
   for (const route of chain) {
     const module = manifest.routes[route.id];
-    if (module !== undefined) out.push(...(await loadList(module, `route "${route.id}"`)));
+    if (module !== undefined) out.push(...(await loadList(module, `route "${route.id}"`, dev)));
   }
   return out;
 }

@@ -1,3 +1,5 @@
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { createRoot, useMemo, useSignal } from "@shadow-js/core";
 import { deserialize } from "@shadow-js/web/server";
 import { describe, expect, it, vi } from "vitest";
@@ -708,5 +710,34 @@ describe("typed server function stream transport", () => {
     expect(validate).not.toHaveBeenCalled();
     expect(handler).not.toHaveBeenCalled();
     expect(t.errors).toEqual([]);
+  });
+
+  it("[RPC-STREAM-LEAK-1] an item that was sent is not kept in memory for the rest of the stream", async () => {
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc") as () => void;
+    const t = harness();
+    const sent: WeakRef<object>[] = [];
+    const response = await rpcStreamResponse(
+      t.runtime,
+      t.event,
+      definition(async function* () {
+        for (let n = 0; ; n += 1) {
+          const item = { n };
+          sent.push(new WeakRef(item));
+          yield item;
+        }
+      }),
+      undefined,
+      LIMITS,
+    );
+    const reader = readerOf(response);
+    for (let n = 0; n < 50; n += 1) await reader.read();
+    // A weak reference holds its target until the job that made it ends.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    gc();
+    const held = sent.filter((ref) => ref.deref() !== undefined).length;
+    await reader.cancel();
+    // The generator's own last item may still be on its frame.
+    expect(held).toBeLessThanOrEqual(2);
   });
 });

@@ -722,6 +722,8 @@ export type UpgradeDecision =
       readonly kind: "websocket";
       /** Handshake headers of the 101 response (Upgrade, Connection, Sec-WebSocket-Accept). */
       readonly headers: Readonly<Record<string, string>>;
+      /** `Set-Cookie` lines of the 101 response: the cookies the middleware and the route's hook set. */
+      readonly cookies?: readonly string[];
       start(sink: WebSocketSink): WebSocketInput;
       /** Starts on a runtime that delivers decoded messages and owns WebSocket framing. */
       startMessages?(

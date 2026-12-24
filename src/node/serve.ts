@@ -9,7 +9,7 @@ import {
   type Server as HttpsServer,
   type ServerOptions as HttpsServerOptions,
 } from "node:https";
-import { Server as NetServer, Socket } from "node:net";
+import { Server as NetServer } from "node:net";
 import { type Duplex, pipeline, type Writable } from "node:stream";
 import { assertKnownOptions } from "../internal/known-options";
 import { hostCheckOf } from "../server/host-policy";
@@ -33,7 +33,6 @@ import {
   type SlowClientGuard,
 } from "./connection-limits";
 import { createStaticServer, type StaticContext, type StaticOptions } from "./static-files";
-import { answerUpgrade } from "./websocket";
 import { resolveWorkerCount } from "./worker-count";
 
 /** The part of `process` the server uses for shutdown signals. @since 1.0.0 */
@@ -164,6 +163,15 @@ const RESPONSE_CLOSE_LISTENERS = 16;
 /** The most bytes one write to the socket carries (see `sendResponse`). */
 const WRITE_SLICE_BYTES = 65_536;
 
+/**
+ * The largest body that is compressed in one call instead of through a stream. Below this, setting a stream up (its
+ * buffers, its events, a trip to the thread pool) costs the event loop as much as compressing the bytes does.
+ */
+const ONE_SHOT_BYTES = 16_384;
+
+/** The most chunks of a body held back while looking whether it is complete (see `sendResponse`). */
+const READY_CHUNKS = 64;
+
 /** Statuses and methods whose response has no body. */
 function hasNoBody(status: number, method: string): boolean {
   return method === "HEAD" || status === 204 || status === 304 || status < 200;
@@ -223,6 +231,9 @@ function drained(sink: Writable, res: ServerResponse): Promise<void> {
  * body, which in turn aborts the render. Compression flushes after every chunk, so a streamed
  * page still arrives progressively.
  *
+ * A body that is already complete goes out together with the headers, in one write and with its `Content-Length`.
+ * The headers of any other body leave in the turn of the event loop after this call, whether or not a chunk is ready.
+ *
  * @param res The Node response.
  * @param response The Web response.
  * @param context Method, negotiation inputs and shutdown state.
@@ -234,15 +245,18 @@ export async function sendResponse(
   context: SendContext,
 ): Promise<void> {
   const { compressor } = context;
-  const noBody = hasNoBody(response.status, context.method) || response.body === null;
-  const type = response.headers.get("content-type");
-  const length = response.headers.get("content-length");
-  const cacheControl = response.headers.get("cache-control") ?? "";
+  const { headers } = response;
+  // Of a client that left before there was an answer, the body's source is told: nothing is read.
+  const noBody =
+    hasNoBody(response.status, context.method) || response.body === null || res.destroyed;
+  const type = headers.get("content-type");
+  const length = headers.get("content-length");
+  const cacheControl = headers.get("cache-control") ?? "";
   const encoding =
     compressor !== undefined &&
     !noBody &&
     response.status !== 206 &&
-    !response.headers.has("content-encoding") &&
+    !headers.has("content-encoding") &&
     !/no-transform/i.test(cacheControl) &&
     compressor.compressible(type) &&
     !(type ?? "").toLowerCase().startsWith("text/event-stream") &&
@@ -250,50 +264,86 @@ export async function sendResponse(
       ? negotiateEncoding(context.acceptEncoding)
       : undefined;
   // The app's filter is asked last, only for a response that would be compressed.
+  const wanted =
+    encoding !== undefined && compressor?.permits(context.request, response, context.onError)
+      ? encoding
+      : undefined;
+
+  const reader = noBody ? undefined : response.body?.getReader();
+  let gone = false;
+  const onClose = (): void => {
+    gone = true;
+    reader?.cancel().catch(context.onError);
+  };
+  if (reader !== undefined) res.once("close", onClose);
+
+  // Look at what the body has before the headers go: a body that is all there is answered in one piece. A page that was
+  // streamed but had nothing to wait for is one too (the shell and the end of the document). `ready` holds what was read,
+  // `ahead` is a read that was started and not used yet: whatever it settles with, a failure included, is handled where
+  // the body is sent.
+  const ready: Uint8Array[] = [];
+  let bytesReady = 0;
+  let whole = false;
+  let ahead: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> | undefined;
+  if (reader !== undefined) {
+    let timer: ReturnType<typeof setImmediate> | undefined;
+    const turn = new Promise<undefined>((resolve) => {
+      timer = setImmediate(resolve, undefined);
+    });
+    while (!whole && bytesReady <= WRITE_SLICE_BYTES && ready.length < READY_CHUNKS) {
+      ahead = reader.read();
+      const read = await Promise.race([ahead, turn]).catch(() => undefined);
+      if (read === undefined) break;
+      if (read.done) whole = true;
+      else {
+        ready.push(read.value);
+        bytesReady += read.value.byteLength;
+        ahead = undefined;
+      }
+    }
+    clearImmediate(timer);
+  }
+  // Without a flush a streamed page would wait in the compressor; a body that is complete has nothing to wait for.
+  const progressive = length === null && !whole;
+  const body = whole && bytesReady <= WRITE_SLICE_BYTES ? Buffer.concat(ready) : undefined;
+
+  const oneShot =
+    wanted !== undefined && body !== undefined && bytesReady <= ONE_SHOT_BYTES
+      ? compressor?.compress(wanted, body)
+      : undefined;
   const compression =
-    encoding === undefined ||
-    compressor === undefined ||
-    !compressor.permits(context.request, response, context.onError)
-      ? undefined
-      : compressor.open(encoding);
+    wanted === undefined || oneShot !== undefined ? undefined : compressor?.open(wanted);
+  const coding = oneShot === undefined && compression === undefined ? undefined : wanted;
 
   res.statusCode = response.status;
   if (response.statusText !== "") res.statusMessage = response.statusText;
-  for (const [name, value] of response.headers) {
+  for (const [name, value] of headers) {
     if (name === "set-cookie") continue;
-    if (compression !== undefined && (name === "content-length" || name === "etag")) continue;
+    if (coding !== undefined && (name === "content-length" || name === "etag")) continue;
     res.setHeader(name, value);
   }
-  const cookies = response.headers.getSetCookie();
+  const cookies = headers.getSetCookie();
   if (cookies.length > 0) res.setHeader("set-cookie", cookies);
-  if (compression !== undefined && encoding !== undefined) {
-    res.setHeader("content-encoding", encoding);
-    const etag = response.headers.get("etag");
+  if (coding !== undefined) {
+    res.setHeader("content-encoding", coding);
+    const etag = headers.get("etag");
     if (etag !== null) res.setHeader("etag", etag.startsWith("W/") ? etag : `W/${etag}`);
   }
   // A compressible answer varies on Accept-Encoding whether or not this server compresses it: a proxy that does
   // (or the platform in front) must not hand a gzipped copy to a client that did not ask for one.
   if ((compressor?.compressible ?? isCompressible)(type)) {
-    const vary = response.headers.get("vary");
+    const vary = headers.get("vary");
     if (vary === null) res.setHeader("vary", "Accept-Encoding");
     else if (!/accept-encoding/i.test(vary)) res.setHeader("vary", `${vary}, Accept-Encoding`);
   }
   if (context.closeConnection) res.setHeader("connection", "close");
 
-  if (noBody || response.body === null) {
-    compression?.release();
-    await response.body?.cancel();
+  if (reader === undefined) {
+    response.body?.cancel().catch(context.onError);
     res.end();
     return;
   }
 
-  const reader = response.body.getReader();
-  let gone = false;
-  const onClose = (): void => {
-    gone = true;
-    reader.cancel().catch(context.onError);
-  };
-  res.once("close", onClose);
   const sink: Writable = compression === undefined ? res : compression.stream;
   if (compression !== undefined) {
     pipeline(compression.stream, res, (error) => {
@@ -301,29 +351,39 @@ export async function sendResponse(
       if (error !== undefined && error !== null && !gone) context.onError(error);
     });
   }
-  res.flushHeaders();
   try {
-    while (!gone) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (gone) break;
-      // One huge chunk is one socket write that completes only when the client has read all of it, so a
-      // slow-but-moving client would look stalled to the write timeout. Slices keep progress observable.
-      for (let offset = 0; offset < value.byteLength && !gone; offset += WRITE_SLICE_BYTES) {
-        const last = offset + WRITE_SLICE_BYTES >= value.byteLength;
-        const accepted = sink.write(
-          offset === 0 && last ? value : value.subarray(offset, offset + WRITE_SLICE_BYTES),
-        );
-        if (last && compression !== undefined && length === null) compression.flush();
-        if (!accepted) await drained(sink, res);
+    const bytes = oneShot ?? (compression === undefined ? body : undefined);
+    if (bytes !== undefined) {
+      if (!gone) res.end(bytes);
+    } else {
+      if (!gone) res.flushHeaders();
+      while (!gone) {
+        let value = ready.shift();
+        if (value === undefined) {
+          const result = await (ahead ?? reader.read());
+          ahead = undefined;
+          if (result.done || gone) break;
+          value = result.value;
+        }
+        // One huge chunk is one socket write that completes only when the client has read all of it, so a
+        // slow-but-moving client would look stalled to the write timeout. Slices keep progress observable.
+        for (let offset = 0; offset < value.byteLength && !gone; offset += WRITE_SLICE_BYTES) {
+          const last = offset + WRITE_SLICE_BYTES >= value.byteLength;
+          const accepted = sink.write(
+            offset === 0 && last ? value : value.subarray(offset, offset + WRITE_SLICE_BYTES),
+          );
+          if (last && compression !== undefined && progressive) compression.flush();
+          if (!accepted) await drained(sink, res);
+        }
+        if (value.byteLength === 0 && compression !== undefined && progressive) compression.flush();
       }
-      if (value.byteLength === 0 && compression !== undefined && length === null)
-        compression.flush();
+      if (!gone) sink.end();
     }
-    if (!gone) sink.end();
   } catch (error) {
     // The body failed after the status line was sent: the only honest signal left is a broken connection.
     if (!gone) context.onError(error);
+    // Reported: the compressor's pipeline only sees its stream end early.
+    gone = true;
     compression?.release();
     res.destroy(error instanceof Error ? error : new Error(String(error)));
   } finally {
@@ -585,16 +645,26 @@ export async function serve(handler: Handler, options: ServeOptions = {}): Promi
   const decide = handler.upgrade;
   if (decide !== undefined) {
     server.on("upgrade", (req, socket, head) => {
-      // The connection is a WebSocket from here on: it may stay silent, and its liveness is the ping's job.
-      if (socket instanceof Socket) socket.setTimeout(0);
-      void answerUpgrade(req, socket, head, {
-        decide: (request, platform) => decide.call(handler, request, platform),
-        secure: options.tls !== undefined,
-        trustProxy,
-        draining: () => draining || quiescing,
-        report: reportFailure,
-        sockets: upgraded,
-      });
+      // Node took its own error listener off the socket: a client that resets it now would end the process.
+      const failed = (error: unknown): void => {
+        reportFailure(error);
+        socket.destroy();
+      };
+      socket.on("error", failed);
+      // Loaded with the first upgrade: most servers have no WebSocket route.
+      void import("./websocket")
+        .then(({ answerUpgrade }) => {
+          socket.off("error", failed);
+          return answerUpgrade(req, socket, head, {
+            decide: (request, platform) => decide.call(handler, request, platform),
+            secure: options.tls !== undefined,
+            trustProxy,
+            draining: () => draining || quiescing,
+            report: reportFailure,
+            sockets: upgraded,
+          });
+        })
+        .catch(failed);
     });
   }
   server.headersTimeout = limits.headersTimeoutMs;

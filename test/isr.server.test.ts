@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createKeyValueCacheStore, createMemoryCacheStore } from "../src/server/cache-store";
 import { createHandler, type DuskRuntimeManifest, type HandlerOptions } from "../src/server/index";
+import { cacheableRequest } from "../src/server/isr";
 import { createFakeKeyValue } from "../src/testing/key-value";
 import { load } from "./support/compile";
 import { allFeatures } from "./support/features";
@@ -225,6 +226,21 @@ describe("ISR: when a page is served from the cache", () => {
     const anon = await t.get("/personal");
     expect(await t.body(anon)).toContain("hello anon");
     expect(t.app.counts["personal"]).toBe(3);
+  });
+
+  it("[ISR-06b] a cookie the parser leaves out still counts: a page that reads the raw header is not stored for everyone", () => {
+    const policy = { fresh: 60, stale: 60, cookies: ["theme"], searchParams: undefined };
+    const cacheable = (cookie: string): boolean =>
+      cacheableRequest(new Request("https://app.test/news", { headers: { cookie } }), policy);
+    expect(cacheable("theme=dark")).toBe(true);
+    expect(cacheable("theme=dark; ")).toBe(true);
+    expect(cacheable("theme=dark; user[id]=7")).toBe(false);
+    expect(cacheable("theme=dark; token")).toBe(false);
+    expect(cacheable("theme=dark; =7")).toBe(false);
+    expect(cacheable(`theme=${"x".repeat(9000)}`)).toBe(false);
+    const many = Array.from({ length: 50 }, () => "theme=dark").join("; ");
+    expect(cacheable(many)).toBe(true);
+    expect(cacheable(`${many}; user=7`)).toBe(false);
   });
 
   it("[ISR-07] an Authorization header bypasses the cache", async () => {

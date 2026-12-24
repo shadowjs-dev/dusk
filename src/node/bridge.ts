@@ -25,7 +25,8 @@ const UNSUPPORTED_METHODS: ReadonlySet<string> = new Set(["TRACE", "TRACK", "CON
 function occurrences(rawHeaders: readonly string[], name: string): number {
   let count = 0;
   for (let index = 0; index < rawHeaders.length; index += 2) {
-    if (rawHeaders[index]?.toLowerCase() === name) count += 1;
+    const header = rawHeaders[index];
+    if (header?.length === name.length && header.toLowerCase() === name) count += 1;
   }
   return count;
 }
@@ -43,20 +44,11 @@ export function lastValue(value: string | string[] | undefined): string | undefi
   return last === undefined || last === "" ? undefined : last;
 }
 
-/**
- * The public URL of a Node request, built the way the request bridge builds it: the framing and Host checks of
- * {@link toWebRequest}, then `scheme://host` + the request target. The static file layer reads the host from this same
- * function, so a file is never answered for a Host the bridge would not hand to the handler.
- *
- * @param req The Node request.
- * @param options Proxy trust.
- * @returns The URL, or the rejection to answer.
- * @internal
- */
-export function requestUrlOf(
+/** The checked public URL of a request as text (see {@link requestUrlOf}). */
+function hrefOf(
   req: IncomingMessage,
   options: BridgeOptions,
-): { readonly url: URL } | { readonly rejection: BridgeRejection } {
+): { readonly href: string } | { readonly rejection: BridgeRejection } {
   const target = req.url ?? "";
   if (!target.startsWith("/")) return { rejection: { status: 400, message: "Bad Request" } };
   for (const name of ["content-length", "transfer-encoding", "host"]) {
@@ -85,7 +77,25 @@ export function requestUrlOf(
         : "http";
   const href = `${protocol}://${host}${target}`;
   if (!URL.canParse(href)) return { rejection: { status: 400, message: "Bad Request" } };
-  return { url: new URL(href) };
+  return { href };
+}
+
+/**
+ * The public URL of a Node request, built the way the request bridge builds it: the framing and Host checks of
+ * {@link toWebRequest}, then `scheme://host` + the request target. The static file layer reads the host from this same
+ * function, so a file is never answered for a Host the bridge would not hand to the handler.
+ *
+ * @param req The Node request.
+ * @param options Proxy trust.
+ * @returns The URL, or the rejection to answer.
+ * @internal
+ */
+export function requestUrlOf(
+  req: IncomingMessage,
+  options: BridgeOptions,
+): { readonly url: URL } | { readonly rejection: BridgeRejection } {
+  const built = hrefOf(req, options);
+  return "rejection" in built ? built : { url: new URL(built.href) };
 }
 
 /**
@@ -106,9 +116,8 @@ export function toWebRequest(
   res: ServerResponse,
   options: BridgeOptions,
 ): { readonly request: Request } | { readonly rejection: BridgeRejection } {
-  const built = requestUrlOf(req, options);
+  const built = hrefOf(req, options);
   if ("rejection" in built) return built;
-  const url = built.url;
   // Not implemented, like the handler answers a method it does not know (501), and not a failure worth a log line.
   if (UNSUPPORTED_METHODS.has((req.method ?? "GET").toUpperCase()))
     return { rejection: { status: 501, message: "Not Implemented" } };
@@ -134,13 +143,23 @@ export function toWebRequest(
     !BODYLESS.has(method) &&
     (req.headers["transfer-encoding"] !== undefined ||
       (req.headers["content-length"] !== undefined && req.headers["content-length"] !== "0"));
-  const init: RequestInit & { duplex?: "half" } = { method, headers, signal: abort.signal };
-  if (hasBody) {
-    // Readable.toWeb applies backpressure: the socket is not read faster than the consumer pulls.
-    init.body = Readable.toWeb(req) as ReadableStream<Uint8Array>;
-    init.duplex = "half";
-  }
-  return { request: new Request(url, init) };
+  // Readable.toWeb applies backpressure: the socket is not read faster than the consumer pulls.
+  const body = hasBody ? (Readable.toWeb(req) as ReadableStream<Uint8Array>) : null;
+  const init: RequestInit & { duplex: "half" } = {
+    method,
+    headers,
+    signal: abort.signal,
+    body,
+    duplex: "half",
+  };
+  const request = new Request(built.href, init);
+  // A body nobody read holds the connection: the next request on it waits behind those bytes. They are dropped once the
+  // answer is out (Node does the same for a request without a Web stream on it).
+  if (hasBody)
+    res.once("finish", () => {
+      if (!request.bodyUsed) req.removeAllListeners("data").resume();
+    });
+  return { request };
 }
 
 /**

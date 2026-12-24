@@ -16,7 +16,7 @@ import type { Middleware, RequestEvent } from "./types";
 export async function runMiddleware(
   chain: readonly Middleware[],
   event: RequestEvent,
-  final: () => Promise<Response>,
+  final: () => Response | Promise<Response>,
 ): Promise<Response> {
   let called = -1;
   // async: a middleware that throws synchronously rejects instead of unwinding through `next()`.

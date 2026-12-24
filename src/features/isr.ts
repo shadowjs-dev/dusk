@@ -16,7 +16,6 @@ import {
 } from "../server/isr";
 import { hasPageMiddleware } from "../server/route-middleware";
 import type { RequestEvent } from "../server/types";
-import { NO_ROUTING } from "../shared/routing-empty";
 
 const CACHE_OPTIONS: ReadonlySet<string> = /* @__PURE__ */ new Set(
   "store maxEntries maxEntryBytes maxInFlight maxWaiters renderTimeoutMs backoffBaseMs backoffMaxMs now kv etag".split(
@@ -85,6 +84,8 @@ export function isr(): DuskFeature {
           lang: input.document?.lang ?? config.document.lang,
         });
         if (input.document !== undefined) event.document.dir = input.document.dir;
+        event.visiblePathname = input.visiblePathname;
+        event.internalAccess = input.internalAccess;
         event.route = { kind: "page", id: undefined, params: NO_PARAMS };
         // From here on the page's reads of the request headers are recorded (the cookie jar was built above, unwatched).
         const read = new Set<string>();
@@ -100,6 +101,8 @@ export function isr(): DuskFeature {
         report: (error) => runtime.report(error, "cache", undefined),
         ...(config.dev ? { warn: options.onWarning ?? warnToConsole } : {}),
       });
+      // Loaded for the first page that route rules can answer, then kept: an `import()` per request is not free.
+      let routingModule: typeof import("../server/routing") | undefined;
       // GET and HEAD pages whose matched routes set `revalidate` are answered through the cache.
       pages.serve = async (event: EventState): Promise<Response> => {
         if (event.method !== "GET" && event.method !== "HEAD") return pages.respond(event);
@@ -109,15 +112,13 @@ export function isr(): DuskFeature {
         // A page with server middleware is never answered from the cache: a cached answer would skip the check.
         if (hasPageMiddleware(config.manifest.middleware, chain)) return pages.respond(event);
         const currentPath = pages.runtime.pageMatcher.stripBase(event.url.pathname) ?? "/";
+        const rules = host.capabilities.routing?.rules;
         // The page's own `revalidate` export wins; a route rule supplies the policy for pages that export none.
-        const policy =
-          policyOf(chain, pages.runtime.specs) ??
-          policyFromRule(
-            (await import("../server/routing")).effectiveRule(
-              host.capabilities.routing?.rules ?? NO_ROUTING,
-              currentPath,
-            ),
-          );
+        let policy = policyOf(chain, pages.runtime.specs);
+        if (policy === undefined && rules !== undefined && rules.routeRules.length > 0) {
+          routingModule ??= await import("../server/routing");
+          policy = policyFromRule(routingModule.effectiveRule(rules, currentPath));
+        }
         return policy === undefined ? pages.respond(event) : cache.serve(event, policy);
       };
       host.capabilities.isr = {

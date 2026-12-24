@@ -9,6 +9,7 @@ import { runMiddleware } from "./middleware-chain";
 import type { RewriteInstruction } from "./rewrite";
 import { rewriteOf } from "./rewrite";
 import type { AssetDecision } from "./types";
+import { mergeVary } from "./vary";
 
 /** The marker the middleware's `next()` answers with in the static-file gate: the request is not answered by the app. */
 const GATE_PASS = "x-dusk-asset-pass";
@@ -56,7 +57,8 @@ function fileHeaders(event: EventState, outcome: Response): Headers {
   }
   for (const [name, value] of event.responseHeaders) {
     if (name === "set-cookie" || FILE_OWNED.has(name)) continue;
-    headers.set(name, value);
+    if (name === "vary") mergeVary(headers, value);
+    else headers.set(name, value);
   }
   for (const cookie of outcome.headers.getSetCookie()) headers.append("set-cookie", cookie);
   for (const cookie of event.responseHeaders.getSetCookie()) headers.append("set-cookie", cookie);

@@ -68,6 +68,7 @@ function headersCarryNonce(event: EventState, headers: Headers): boolean {
  * @param response The route's answer.
  * @param headers The answer's headers, complete except for the entity tag (set in place).
  * @param cacheEtag `cache.etag` (true unless turned off).
+ * @param report Receives the error of a body that fails while it is released unread.
  * @returns The response to send.
  * @internal
  */
@@ -76,11 +77,12 @@ export async function finishAnswer(
   response: Response,
   headers: Headers,
   cacheEtag: boolean,
+  report: (error: unknown) => void,
 ): Promise<Response> {
-  const tagged = await tagStep(event, response, headers, cacheEtag);
+  const tagged = await tagStep(event, response, headers, cacheEtag, report);
   if (tagged?.response !== undefined) return tagged.response;
   const keepBody = event.method !== "HEAD" && response.body !== null;
-  if (event.method === "HEAD") void response.body?.cancel();
+  if (event.method === "HEAD") response.body?.cancel().catch(report);
   const final = new Response(tagged?.body ?? (keepBody ? response.body : null), {
     status: response.status,
     statusText: response.statusText,
@@ -100,6 +102,7 @@ async function tagStep(
   response: Response,
   headers: Headers,
   cacheEtag: boolean,
+  report: (error: unknown) => void,
 ): Promise<{ readonly response?: Response; readonly body?: Uint8Array<ArrayBuffer> } | undefined> {
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (
@@ -124,7 +127,7 @@ async function tagStep(
     etagMatches(condition, etag)
   ) {
     // A body read for a generated tag is consumed; any other body is released unread.
-    if (body === undefined) void response.body?.cancel();
+    if (body === undefined) response.body?.cancel().catch(report);
     headers.delete("content-length");
     headers.delete("content-type");
     return { response: new Response(null, { status: 304, headers }) };

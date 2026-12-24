@@ -39,6 +39,20 @@ describe("client environment variables", () => {
     ]);
   });
 
+  it("[SENV-03b] one name used for both env objects in different functions ends, and is checked against both", () => {
+    const code = [
+      "export function a() { const env = import.meta.env; return env.MODE; }",
+      "export function b() { const env = process.env; return env.NODE_ENV; }",
+      "export function c() { const env = process.env; return env.API_SECRET; }",
+      "export function d() { const { OTHER_SECRET } = process.env; return OTHER_SECRET; }",
+    ].join("\n");
+    const found = findForbiddenEnvReads(code, "a.ts", prefixes);
+    expect(found.map(({ name, line }) => [name, line])).toEqual([
+      ["API_SECRET", 3],
+      ["OTHER_SECRET", 4],
+    ]);
+  });
+
   it("[SENV-04] extra prefixes are honored; unsafe ones are refused", () => {
     expect(
       findForbiddenEnvReads(`export const a = import.meta.env.APP_NAME;`, "a.ts", [

@@ -12,6 +12,7 @@ import type { RequestEvent, RouteMiddlewareManifest } from "./types";
  * @param pathname The path of the page (without the base).
  * @param event The event the middleware sees.
  * @param final Runs when every middleware let the request through.
+ * @param dev Whether the handler runs in dev, where modules are loaded for every request.
  * @returns What the chain answered.
  * @internal
  */
@@ -21,8 +22,9 @@ export async function runPageMiddleware(
   pathname: string,
   event: RequestEvent,
   final: () => Promise<Response>,
+  dev: boolean,
 ): Promise<Response> {
   if (matcher === undefined) return new Response(null, { status: 403 });
-  const chain = await pageMiddlewareFor(manifest, matcher.match(pathname, "public"));
+  const chain = await pageMiddlewareFor(manifest, matcher.match(pathname, "public"), dev);
   return runMiddleware(chain, event, final);
 }

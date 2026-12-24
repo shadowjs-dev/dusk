@@ -9,7 +9,7 @@ import type { RouteRule } from "../shared/routing-config";
 import { markProcessLocalStore } from "../shared/worker-info";
 import { type CacheEntry, type CacheStore, createMemoryCacheStore } from "./cache-store";
 import { getRequestEvent } from "./context";
-import { parseCookies } from "./cookies";
+import { COOKIE_LIMITS, parseCookies } from "./cookies";
 import { purgeDataTag } from "./data-cache";
 import type { EventState } from "./event";
 import { createKvCacheStore } from "./kv-adapters";
@@ -292,17 +292,22 @@ export function policyOf(
 
 /**
  * Whether a request may be answered from the cache: no `Authorization`, and every cookie it carries is
- * one the page declares.
+ * one the page declares. The header is read as it was sent, not through the cookie parser: what the parser leaves out (a
+ * name that is not a token, a cookie past its count, a header past its length) is still there for a page that reads the
+ * header itself, and such a page must not be stored for everyone.
  * @internal
  */
 export function cacheableRequest(request: Request, policy: CachePolicy): boolean {
   if (request.headers.has("authorization")) return false;
   const header = request.headers.get("cookie");
   if (header === null) return true;
-  for (const name of parseCookies(header).keys()) {
-    if (!policy.cookies.includes(name)) return false;
-  }
-  return true;
+  if (header.length > COOKIE_LIMITS.maxHeaderLength) return false;
+  const parts = header.split(";");
+  if (parts.length > COOKIE_LIMITS.maxCookies) return false;
+  return parts.every((part) => {
+    const name = (part.split("=", 1)[0] ?? "").trim();
+    return name === "" ? part.trim() === "" : policy.cookies.includes(name);
+  });
 }
 
 /**
@@ -470,7 +475,7 @@ function withHeaders(response: Response, extra: Readonly<Record<string, string>>
   });
 }
 
-/** An answer that could not be stored, as plain data: every request that shared the render builds its own `Response`. */
+/** An answer that could not be stored, as plain data: a request that may share the render builds its own `Response`. */
 interface Unstored {
   readonly status: number;
   readonly statusText: string;
@@ -478,10 +483,35 @@ interface Unstored {
   readonly text: string;
 }
 
+/** What every outcome says about whom it may answer. */
+interface Rendered {
+  /** The request the page was rendered for. */
+  readonly request: EventState;
+  /** Whether the page depends on nothing but its key and the headers in `vary`, so another request may get it. */
+  readonly shared: boolean;
+  /** The request headers the page varies on. */
+  readonly vary: readonly string[];
+  /** The purge mark taken before the render (see `PurgeGuard`), and the tags of the page. */
+  readonly mark: number;
+  readonly tags: readonly string[];
+}
+
 /** The outcome of one render: the stored entry, or the answer that could not be stored. */
-type Regeneration =
-  | { readonly kind: "entry"; readonly entry: CacheEntry }
-  | { readonly kind: "response"; readonly answer: Unstored; readonly source: EventState };
+type Regeneration = Rendered &
+  (
+    | { readonly kind: "entry"; readonly entry: CacheEntry }
+    | { readonly kind: "response"; readonly answer: Unstored; readonly source: EventState }
+  );
+
+/** How often a request asks for a page again when the render it waited for was not for it. Then it renders its own. */
+const MAX_JOINS = 2;
+
+/** The names of a Vary index entry, or undefined for a page. */
+function indexOf(entry: CacheEntry | undefined): readonly string[] | undefined {
+  return entry?.headers.some(([name]) => name === VARY_INDEX) === true
+    ? entry.body.split(",").filter((name) => name !== "")
+    : undefined;
+}
 
 /** What a render of the cache needs from the request it stands for. */
 export interface RenderInput {
@@ -497,6 +527,10 @@ export interface RenderInput {
    * from them, and the entry is keyed by what decided them: the URL, or the request headers its `Vary` names.
    */
   readonly document?: DocumentAttributes;
+  /** The path the browser shows when a rewrite moved the request to `url`: the page is rendered as that path. */
+  readonly visiblePathname?: string | undefined;
+  /** Whether a rewrite moved the request, so the page may be a private route. */
+  readonly internalAccess: boolean;
   /**
    * Aborts when every request waiting for the render left, or the render timed out. The render's event carries it as
    * `event.signal`, so a loader that passes it to `fetch` stops with the render.
@@ -527,9 +561,9 @@ export interface Isr {
   /**
    * Answers a GET or HEAD request for a page with a policy: from the cache when fresh, the stale entry
    * (and one background refresh) within the stale window, otherwise a render shared with the concurrent
-   * requests for the same key.
+   * requests for the same key. `attempt` is how often the request already waited for a render that was not for it.
    */
-  serve(event: EventState, policy: CachePolicy): Promise<Response>;
+  serve(event: EventState, policy: CachePolicy, attempt?: number): Promise<Response>;
   /** Makes the event a cache owner: `revalidatePath` / `revalidateTag` called inside it reach this cache. */
   adopt(event: RequestEvent): void;
   /** Purges every entry indexed under `tag`. */
@@ -559,6 +593,11 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
   const guard = createPurgeGuard();
   const pathKey = (pathname: string): string =>
     canonicalPath(pathname, config.caseSensitive, config.chainOf, config.base);
+  /** The key of a request before its Vary headers. The page of a rewrite shows the path asked for, so that is in it. */
+  const baseKeyOf = (event: EventState, policy: CachePolicy): string => {
+    const key = keyOf(event.url, event.request, policy, config.caseSensitive, pathKey);
+    return event.visiblePathname === undefined ? key : `${key}#as:${event.visiblePathname}`;
+  };
   /** Pages already warned about, so a busy page does not repeat the message (bounded). */
   const warned = new Set<string>();
   const warnUnkeyed = (path: string, names: readonly string[]): void => {
@@ -662,8 +701,21 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
       return undefined;
     });
     const at = now();
-    if (current !== undefined && (current.freshUntil === null || at < current.freshUntil)) {
-      return { kind: "entry", entry: current };
+    if (
+      current !== undefined &&
+      indexOf(current) === undefined &&
+      (current.freshUntil === null || at < current.freshUntil)
+    ) {
+      const { names } = varyNames(current.headers.find(([name]) => name === "vary")?.[1] ?? null);
+      return {
+        kind: "entry",
+        entry: current,
+        request,
+        shared: true,
+        vary: names,
+        mark: guard.mark(),
+        tags: current.tags,
+      };
     }
     // The page is as old as the moment its render began (RFC 9111 measures age from the request time), and a purge
     // after this mark is a purge of what the render may have read.
@@ -678,6 +730,8 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
       env: request.env,
       headers: request.request.headers,
       document: { lang: request.document.lang, dir: request.document.dir },
+      visiblePathname: request.visiblePathname,
+      internalAccess: request.internalAccess,
       signal,
     });
     const text = await raw.text();
@@ -703,20 +757,29 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
       (name) => name === "*" || !(FRAMEWORK_READS.has(name) || vary.names.includes(name)),
     );
     if (unkeyed.length > 0) warnUnkeyed(request.url.pathname, unkeyed);
-    const storable =
-      raw.status === 200 &&
-      !cookiesSet &&
-      bytes <= config.maxEntryBytes &&
-      !vary.any &&
-      unkeyed.length === 0;
-    if (!storable) {
+    const shared = !cookiesSet && !vary.any && unkeyed.length === 0;
+    const paths = [request.url.pathname];
+    if (request.visiblePathname !== undefined) paths.push(request.visiblePathname);
+    const rendered: Rendered = {
+      request,
+      shared,
+      vary: vary.names,
+      mark,
+      tags: [
+        ...new Set([
+          ...paths.map((path) => `path:${appPathOf(path, config)}`),
+          ...(tagsOf.get(event) ?? []),
+        ]),
+      ],
+    };
+    if (!shared || raw.status !== 200 || bytes > config.maxEntryBytes) {
       const answer: Unstored = {
         status: raw.status,
         statusText: raw.statusText,
         headers: [...raw.headers],
         text,
       };
-      return { kind: "response", answer, source: event };
+      return { ...rendered, kind: "response", answer, source: event };
     }
     const kept: [string, string][] = [];
     for (const [name, value] of raw.headers) if (KEPT_HEADERS.has(name)) kept.push([name, value]);
@@ -726,7 +789,6 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
       else kept[index] = ["vary", varyValue];
     }
     const storedAt = startedAt;
-    const tags = [`path:${appPathOf(request.url.pathname, config)}`, ...(tagsOf.get(event) ?? [])];
     const entry: CacheEntry = {
       status: 200,
       headers: kept,
@@ -736,13 +798,13 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
       storedAt,
       freshUntil: policy.fresh === false ? null : storedAt + policy.fresh * 1000,
       staleUntil: policy.fresh === false ? null : storedAt + (policy.fresh + policy.stale) * 1000,
-      tags: [...new Set(tags)],
+      tags: rendered.tags,
     };
     // A purge of one of its tags began while the page rendered: the page may show what the purge removed, so it
     // answers the requests that waited for it and is not kept.
-    if (guard.touched(mark, entry.tags)) return { kind: "entry", entry };
+    if (guard.touched(mark, entry.tags)) return { ...rendered, kind: "entry", entry };
     // The entry is stored under the key of its own variant (its Vary values), and the base key indexes the names.
-    const base = keyOf(request.url, request.request, policy, config.caseSensitive, pathKey);
+    const base = baseKeyOf(request, policy);
     if (vary.names.length > 0) {
       await storeSafely(base, {
         status: 200,
@@ -757,9 +819,23 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
         tags: entry.tags,
       });
     }
-    await storeSafely(variantKeyOf(base, request.request, vary.names), entry);
-    return { kind: "entry", entry };
+    const variant = variantKeyOf(base, request.request, vary.names);
+    await storeSafely(variant, entry);
+    // A purge that ran while the entry was being written may have looked before it was there.
+    if (guard.touched(mark, entry.tags)) await store.delete(variant).catch(deps.report);
+    return { ...rendered, kind: "entry", entry };
   };
+
+  /**
+   * Whether the page another request had rendered also answers `event`: it depends on nothing the key and the Vary
+   * headers do not hold, those headers are the same, and no purge between the two began after the render did.
+   */
+  const answers = (made: Regeneration, event: EventState, base: string, joined: number): boolean =>
+    made.request === event ||
+    (made.shared &&
+      variantKeyOf(base, made.request.request, made.vary) ===
+        variantKeyOf(base, event.request, made.vary) &&
+      (made.mark >= joined || !guard.touched(made.mark, made.tags)));
 
   const isr: Isr = {
     get inFlight() {
@@ -768,20 +844,18 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
     adopt(event: RequestEvent): void {
       owners.set(event, isr);
     },
-    async serve(event: EventState, policy: CachePolicy): Promise<Response> {
+    async serve(event: EventState, policy: CachePolicy, attempt = 0): Promise<Response> {
       if (!cacheableRequest(event.request, policy)) {
         const response = await deps.renderOwn(event);
         return withHeaders(response, { "x-dusk-cache": "BYPASS" });
       }
-      const base = keyOf(event.url, event.request, policy, config.caseSensitive, pathKey);
+      const base = baseKeyOf(event, policy);
       const first = await store.get(base).catch((error: unknown) => {
         deps.report(error);
         return undefined;
       });
       // A page that varies on request headers keeps an index at the base key: the variant for this request is read instead.
-      const indexed = first?.headers.some(([name]) => name === VARY_INDEX)
-        ? first.body.split(",").filter((name) => name !== "")
-        : undefined;
+      const indexed = indexOf(first);
       const key = indexed === undefined ? base : variantKeyOf(base, event.request, indexed);
       const found =
         indexed === undefined
@@ -802,14 +876,22 @@ export function createIsr(config: ResolvedCache, deps: IsrDeps): Isr {
         }
       }
       let made: Regeneration;
+      const joined = guard.mark();
       try {
         // The request leaves the render when the client goes away; the render stops only when every request left.
-        made = await flights.run(key, (signal) => regenerate(key, event, policy, signal), {
-          signal: event.signal,
-        });
+        made =
+          attempt < MAX_JOINS
+            ? await flights.run(key, (signal) => regenerate(key, event, policy, signal), {
+                signal: event.signal,
+              })
+            : await regenerate(key, event, policy, event.signal);
       } catch (error) {
         if (event.signal.aborted) return new Response(null, { status: 499 });
         throw error;
+      }
+      // The page of a visitor with other headers, or one that was made for its visitor alone, is not this one's.
+      if (!answers(made, event, base, joined)) {
+        return isr.serve(event, policy, made.shared ? attempt + 1 : MAX_JOINS);
       }
       if (made.kind === "entry")
         return respond(made.entry, "MISS", policy, event.nonce, event.method, now());
@@ -892,9 +974,10 @@ export async function revalidatePath(path: string): Promise<void> {
 export async function revalidateTag(tag: string): Promise<void> {
   if (typeof tag !== "string" || tag === "")
     throw new TypeError("revalidateTag: the tag must be a non-empty string.");
-  await ownerOf()?.purgeTag(tag);
-  // The data cache (`cacheData`, `cachedFetch`) is indexed by the same tags.
+  // The data cache (`cacheData`, `cachedFetch`) is indexed by the same tags. It goes first: a page rendered between the
+  // two purges would otherwise be made from the old data and kept.
   await purgeDataTag(tag);
+  await ownerOf()?.purgeTag(tag);
 }
 
 /**

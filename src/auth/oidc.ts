@@ -206,7 +206,10 @@ export interface OidcClient {
   userinfo(event: RequestEvent): Promise<Readonly<Record<string, unknown>>>;
   /** The RP-initiated logout URL (OpenID Connect RP-Initiated Logout 1.0), or `undefined` when the provider has none. */
   logoutUrl(event: RequestEvent, options?: OidcLogoutOptions): Promise<string | undefined>;
-  /** Signs out: revokes the refresh token, destroys the session, redirects to the provider's logout or to the local target. */
+  /**
+   * Signs out: revokes the refresh token, destroys the session, redirects to the provider's logout or to the local target.
+   * When the provider cannot be reached the session still ends here, and the error goes to `report`.
+   */
   signOut(event: RequestEvent, options?: OidcLogoutOptions): Promise<Response>;
 }
 
@@ -236,6 +239,12 @@ interface Transaction {
   readonly r: string;
   /** expires at (ms) */
   readonly e: number;
+}
+
+/** Whose request a call to the provider is made for: what it may reach, and what ends it early. */
+interface Caller {
+  readonly dev: boolean;
+  readonly signal: AbortSignal | undefined;
 }
 
 interface Resolved {
@@ -439,7 +448,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     { readonly promise: Promise<StoredTokens>; until: number }
   >();
 
-  const policyOf = (event: RequestEvent): FetchPolicy => ({
+  const policyOf = (event: Caller): FetchPolicy => ({
     fetch: fetchImpl,
     timeoutMs,
     maxBytes,
@@ -453,7 +462,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
   let discovery: Promise<Resolved> | undefined;
   let retryAfter = 0;
 
-  const resolveStatic = (event: RequestEvent, endpoints: OidcEndpoints): Resolved => {
+  const resolveStatic = (event: Caller, endpoints: OidcEndpoints): Resolved => {
     const loopback = event.dev;
     const url = (value: string | undefined, label: string): URL | undefined =>
       value === undefined ? undefined : checkEndpointUrl(value, label, loopback);
@@ -469,7 +478,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     };
   };
 
-  const discover = async (event: RequestEvent): Promise<Resolved> => {
+  const discover = async (event: Caller): Promise<Resolved> => {
     const issuer = options.issuer as string;
     const policy: FetchPolicy = { ...policyOf(event), signal: undefined };
     const base = checkEndpointUrl(issuer, "issuer", policy.allowLoopbackHttp);
@@ -516,7 +525,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     };
   };
 
-  const endpointsOf = async (event: RequestEvent): Promise<Resolved> => {
+  const endpointsOf = async (event: Caller): Promise<Resolved> => {
     if (options.endpoints !== undefined) return resolveStatic(event, options.endpoints);
     if (discovered !== undefined && now() - discovered.at < discoveryMs) return discovered.value;
     if (discovery !== undefined) return waitFor(discovery, event.signal);
@@ -579,7 +588,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
   };
 
   const tokenRequest = async (
-    event: RequestEvent,
+    event: Caller,
     endpoint: URL,
     values: Record<string, string>,
     code: OidcErrorCode,
@@ -621,7 +630,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
   // ---- ID token validation ---------------------------------------------------------------------------
 
   const keyFor =
-    (event: RequestEvent, resolved: Resolved) => async (header: { alg: string; kid?: string }) => {
+    (event: Caller, resolved: Resolved) => async (header: { alg: string; kid?: string }) => {
       if (isHmacAlgorithm(header.alg)) {
         let key = hmacKeys.get(header.alg);
         if (key === undefined) {
@@ -644,7 +653,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
     new OidcError("OIDC_ID_TOKEN_INVALID", detail);
 
   const validateIdToken = async (
-    event: RequestEvent,
+    event: Caller,
     resolved: Resolved,
     idToken: string,
     expect: {
@@ -990,9 +999,12 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
       let shared = recentRefresh.get(refreshToken);
       if (shared === undefined) {
         const resolvedPromise = (async (): Promise<StoredTokens> => {
-          const resolved = await endpointsOf(event);
+          // Other requests share this exchange, and the provider may have used up the old refresh token by the time one
+          // of them leaves: no single request ends it. The provider timeout still bounds it.
+          const shared: Caller = { dev: event.dev, signal: undefined };
+          const resolved = await endpointsOf(shared);
           const body = await tokenRequest(
-            event,
+            shared,
             resolved.token,
             { grant_type: "refresh_token", refresh_token: refreshToken },
             "OIDC_REFRESH_FAILED",
@@ -1008,7 +1020,7 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
                 "The session has no subject to compare the refreshed ID token with; sign in again.",
               );
             }
-            await validateIdToken(event, resolved, next.idToken, {
+            await validateIdToken(shared, resolved, next.idToken, {
               nonce: undefined,
               accessToken: next.accessToken,
               sub: expected,
@@ -1085,12 +1097,17 @@ export function createOidcClient(options: OidcClientOptions): OidcClient {
 
     async signOut(event, logoutOptions = {}) {
       const session = await sessions.get(event);
-      const resolved = await endpointsOf(event);
       const tokens = storedTokens(session);
-      const target = await client.logoutUrl(event, logoutOptions);
+      // A provider that cannot be reached must not keep the user signed in here: its part of the sign-out is left out.
+      const resolved = await endpointsOf(event).catch((error: unknown) => {
+        report(error);
+        return undefined;
+      });
+      const target =
+        resolved === undefined ? undefined : await client.logoutUrl(event, logoutOptions);
       if (
         logoutOptions.revoke !== false &&
-        resolved.revocation !== undefined &&
+        resolved?.revocation !== undefined &&
         tokens?.refreshToken !== undefined
       ) {
         const values: Record<string, string> = {

@@ -159,6 +159,246 @@ describe("sessions", () => {
     expect((await (await client.get("/s")).json()).user).toBeNull();
   });
 
+  it("[SSES-06b] a request that was running when the session was destroyed does not bring it back", async () => {
+    const store = createMemorySessionStore();
+    const sessions = createSessionManager({ secrets: [SECRET], store });
+    let arrived = (): void => undefined;
+    let release = (): void => undefined;
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const routes = apiRoute({
+      POST: async (event) => {
+        const session = await sessions.get(event);
+        session.regenerate();
+        session.set("user", "ada");
+        return json({ id: session.id });
+      },
+      PUT: async (event) => {
+        (await sessions.get(event)).set("seen", 1);
+        arrived();
+        await held;
+        return json({});
+      },
+      DELETE: async (event) => {
+        (await sessions.get(event)).destroy();
+        return json({});
+      },
+    });
+    const handler = createHandler({
+      features: allFeatures(),
+      manifest: {
+        routes: [],
+        apiRoutes: [{ id: "s", path: "/s", load: async () => routes }],
+        serverFns: {},
+        assets: { entry: "", css: [], preloads: {}, base: "/" },
+        App: () => null,
+      },
+      dev: true,
+      middleware: [sessions.middleware() as Middleware],
+      onError: () => undefined,
+    });
+    const client = createTestClient(handler, { origin: "https://app.test" });
+    const { id } = (await (await client.post("/s")).json()) as { id: string };
+    const slow = client.put("/s");
+    await reached;
+    await client.delete("/s");
+    release();
+    const late = await slow;
+    expect(await store.get(id)).toBeUndefined();
+    expect(store.size).toBe(0);
+    expect(late.headers.getSetCookie()).toEqual([]);
+  });
+
+  /** A session whose id was just rotated, with a second client that still sends the cookie from before. */
+  async function rotated(): Promise<{
+    store: ReturnType<typeof createMemorySessionStore>;
+    client: ReturnType<typeof setup>["client"];
+    late: ReturnType<typeof setup>["client"];
+    headers: { cookie: string };
+    oldId: string;
+    newId: string;
+    advance(ms: number): void;
+  }> {
+    let time = 1_000_000;
+    const now = (): number => time;
+    const store = createMemorySessionStore({ now });
+    const options = { store, rotateAfterSeconds: 60, now };
+    const { client } = setup(options);
+    const { id: oldId } = (await (await client.post("/s")).json()) as { id: string };
+    const cookie = client.cookies
+      .all()
+      .map((one) => `${one.name}=${one.value}`)
+      .join("; ");
+    time += 61_000;
+    const { id: newId } = (await (await client.get("/s")).json()) as { id: string };
+    expect(newId).not.toBe(oldId);
+    expect(await store.get(newId)).toBeDefined();
+    const advance = (ms: number): void => {
+      time += ms;
+    };
+    return {
+      store,
+      client,
+      late: setup(options).client,
+      headers: { cookie },
+      oldId,
+      newId,
+      advance,
+    };
+  }
+
+  it("[SSES-06c] a sign-out by a request that still holds the id before a rotation ends the session under the new id too", async () => {
+    const { store, client, late, headers, oldId, newId } = await rotated();
+    await late.delete("/s", { headers });
+    expect(await store.get(oldId)).toBeUndefined();
+    expect(await store.get(newId)).toBeUndefined();
+    expect((await (await client.get("/s")).json()).user).toBeNull();
+  });
+
+  it("[SSES-06d] writes under the id before a rotation do not make that id outlive its grace period", async () => {
+    const { store, client, late, headers, oldId, advance } = await rotated();
+    for (let i = 0; i < 2; i++) {
+      advance(4000);
+      expect((await late.put("/s", { headers })).status).toBe(200);
+      expect(await store.get(oldId)).toBeDefined();
+    }
+    advance(3000);
+    expect(await store.get(oldId)).toBeUndefined();
+    expect((await (await client.get("/s")).json()).user).toBe("ada");
+  });
+
+  it("[SSES-06h] a request that began before the rotation and ends after it does not extend the old id's grace period", async () => {
+    let time = 1_000_000;
+    const now = (): number => time;
+    const store = createMemorySessionStore({ now });
+    const sessions = createSessionManager({
+      secrets: [SECRET],
+      store,
+      rotateAfterSeconds: 60,
+      now,
+    });
+    let run = async (): Promise<void> => undefined;
+    const routes = apiRoute({
+      POST: async (event) => {
+        const session = await sessions.get(event);
+        session.set("theme", "dark");
+        return json({ id: session.id });
+      },
+      PUT: async (event) => {
+        (await sessions.get(event)).set("seen", 1);
+        await run();
+        return json({});
+      },
+      GET: async (event) => json({ id: (await sessions.get(event)).id }),
+    });
+    const handler = createHandler({
+      features: allFeatures(),
+      manifest: {
+        routes: [],
+        apiRoutes: [{ id: "s", path: "/s", load: async () => routes }],
+        serverFns: {},
+        assets: { entry: "", css: [], preloads: {}, base: "/" },
+        App: () => null,
+      },
+      middleware: [sessions.middleware() as Middleware],
+      onError: () => undefined,
+    });
+    const client = createTestClient(handler, { origin: "https://app.test", now });
+    const { id } = (await (await client.post("/s")).json()) as { id: string };
+    time += 50_000;
+    run = async () => {
+      time += 20_000;
+      await client.get("/s");
+      time += 5000;
+    };
+    expect((await client.put("/s")).status).toBe(200);
+    expect((await store.get(id))?.data).toEqual({ theme: "dark", seen: 1 });
+    time += 6000;
+    expect(await store.get(id)).toBeUndefined();
+  });
+
+  it("[SSES-06e] a sign-out under the new id ends the id before the rotation too, inside its grace period", async () => {
+    const { store, client, late, headers } = await rotated();
+    await client.delete("/s");
+    expect((await (await late.get("/s", { headers })).json()).user).toBeNull();
+    expect(store.size).toBe(0);
+  });
+
+  it("[SSES-06f] regenerate() under the id before a rotation retires the new id too", async () => {
+    const { store, late, headers, oldId, newId } = await rotated();
+    await late.post("/s", { headers });
+    expect(await store.get(oldId)).toBeUndefined();
+    expect(await store.get(newId)).toBeUndefined();
+    expect(store.size).toBe(1);
+  });
+
+  it("[SSES-06g] two requests that are due to rotate at once end up with one new id, and the write of either stays", async () => {
+    let time = 1_000_000;
+    const now = (): number => time;
+    const store = createMemorySessionStore({ now });
+    const sessions = createSessionManager({
+      secrets: [SECRET],
+      store,
+      rotateAfterSeconds: 60,
+      now,
+    });
+    let waiting: (() => void) | undefined;
+    const routes = apiRoute({
+      POST: async (event) => {
+        (await sessions.get(event)).set("theme", "dark");
+        return json({});
+      },
+      PUT: async (event) => {
+        (await sessions.get(event)).set("first", 1);
+        return json({});
+      },
+      GET: async (event) => {
+        await sessions.get(event);
+        await new Promise<void>((resolve) => {
+          waiting = resolve;
+          arrived();
+        });
+        return json({});
+      },
+    });
+    let arrived = (): void => undefined;
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    const handler = createHandler({
+      features: allFeatures(),
+      manifest: {
+        routes: [],
+        apiRoutes: [{ id: "s", path: "/s", load: async () => routes }],
+        serverFns: {},
+        assets: { entry: "", css: [], preloads: {}, base: "/" },
+        App: () => null,
+      },
+      middleware: [sessions.middleware() as Middleware],
+      onError: () => undefined,
+    });
+    const client = createTestClient(handler, { origin: "https://app.test", now });
+    await client.post("/s");
+    time += 61_000;
+    const slow = client.get("/s");
+    await reached;
+    const quick = await client.put("/s");
+    waiting?.();
+    const late = await slow;
+    const value = (response: Response): string | undefined =>
+      response.headers.getSetCookie()[0]?.split(";")[0];
+    expect(value(quick)).toBeDefined();
+    expect(value(late)).toBe(value(quick));
+    // The session and the copy under the old id; no third record is left behind.
+    expect(store.size).toBe(2);
+    const id = value(late)?.split("=")[1]?.split(".")[0] ?? "";
+    expect((await store.get(id))?.data).toEqual({ theme: "dark", first: 1 });
+  });
+
   it("[SSES-07] the idle timeout ends a session; activity within it keeps it", async () => {
     let now = 1_000_000;
     const { client } = setup({

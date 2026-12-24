@@ -253,6 +253,8 @@ export class EventState implements RequestEvent {
    * @internal
    */
   inheritFrom(source: EventState): void {
+    // One jar for both: what this event sets for the browser goes out with the answer of `source`.
+    this.#ck = source.cookies;
     if (source.#lc !== undefined) Object.assign(this.locals, source.#lc);
     if (source.#vl !== undefined) {
       this.#vl ??= new Map();

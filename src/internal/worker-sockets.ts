@@ -68,6 +68,7 @@ export function createWorkerFetch(handler: Handler): FetchModule {
           const headers = new Headers(decision.headers);
           for (const name of ["upgrade", "connection", "sec-websocket-accept"])
             headers.delete(name);
+          for (const cookie of decision.cookies ?? []) headers.append("set-cookie", cookie);
           const init: ResponseInit & { webSocket: object } = {
             status: 101,
             headers,

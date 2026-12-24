@@ -263,7 +263,7 @@ export function allowOf(methods: readonly string[]): string {
 
 /**
  * Dispatches a request to an API module: the method's handler, then `ALL` (when the module has it), `HEAD` answered by
- * `GET` without a body, `OPTIONS` answered with `Allow` when not handled, anything else 405 with `Allow`. The `Allow`
+ * `GET` (the body is dropped when the answer is finished, see `finishAnswer`), `OPTIONS` answered with `Allow` when not handled, anything else 405 with `Allow`. The `Allow`
  * list is the module's methods plus `extra` (the methods of the other routes on the same path).
  *
  * @param event The request event.
@@ -286,27 +286,12 @@ export function dispatchApi(
     }
     throw new HttpError(405, "Method Not Allowed", { headers: { allow } });
   }
-  const finish = (response: Response): Response | Promise<Response> => {
-    if (method !== "HEAD") return response;
-    const canceled = response.body?.cancel();
-    const head = markOwnedResponse(
-      new Response(null, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      }),
-      event,
-    );
-    return canceled === undefined ? head : canceled.then(() => head);
-  };
   const middlewares = module.middleware;
   if (middlewares === undefined || middlewares.length === 0) {
     const raw = handler(event);
     return raw instanceof Promise
-      ? raw.then((result) => finish(toResponse(result, event)))
-      : finish(toResponse(raw, event));
+      ? raw.then((result) => toResponse(result, event))
+      : toResponse(raw, event);
   }
-  return runMiddleware(middlewares, event, async () =>
-    toResponse(await handler(event), event),
-  ).then(finish);
+  return runMiddleware(middlewares, event, async () => toResponse(await handler(event), event));
 }

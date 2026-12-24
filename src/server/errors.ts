@@ -1,7 +1,7 @@
 import { SearchValidationError } from "@shadow-js/router/core";
 import { HttpError, isHttpError, reasonPhrase } from "../internal/http-error";
 import { isNotFound } from "../internal/redirect";
-import type { ErrorBody, ValidationIssue } from "./types";
+import type { ErrorBody, RequestEvent, ValidationIssue } from "./types";
 import { ValidationError } from "./validate";
 
 /**
@@ -72,11 +72,16 @@ function errorDesc(
  * standard reason phrase unless `dev` is on. Details of unexpected errors never leave the server.
  *
  * @param error Any thrown value.
- * @param dev Whether development details may be shown.
+ * @param event The request: whether development details may be shown, and whether it was canceled. Without it the
+ * error is described as in production.
  * @returns Status, public message and whether to report it.
  * @internal
  */
-export function describeError(error: unknown, dev: boolean): ErrorDescription {
+export function describeError(
+  error: unknown,
+  event?: Pick<RequestEvent, "dev" | "signal">,
+): ErrorDescription {
+  const dev = event?.dev === true;
   if (error instanceof SearchValidationError) {
     // A rejected query is the client's error: 400 with the failing keys and a stable code (G-C3).
     const keys = error.issues.map((issue) => issue.path.join(".")).filter((key) => key !== "");
@@ -107,7 +112,9 @@ export function describeError(error: unknown, dev: boolean): ErrorDescription {
     );
   }
   if (isNotFound(error)) return errorDesc(404, "NotFound", reasonPhrase(404));
-  if (isAbort(error)) return errorDesc(499, "Aborted", "Client Closed Request");
+  // Only a canceled request has nobody to answer. The app's own abort (a time limit on a fetch) is an error like any other.
+  if (isAbort(error) && event?.signal.aborted === true)
+    return errorDesc(499, "Aborted", "Client Closed Request");
   const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   return errorDesc(500, "Error", dev ? detail : reasonPhrase(500), true);
 }

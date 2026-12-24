@@ -54,11 +54,14 @@ function appManifest(
   };
 }
 
-function boot(manifest: DuskRuntimeManifest, options: { csrf?: boolean } = {}): TestClient {
+function boot(
+  manifest: DuskRuntimeManifest,
+  options: { csrf?: boolean; dev?: boolean } = {},
+): TestClient {
   const handler: DuskHandler = createHandler({
     features: allFeatures(),
     manifest,
-    dev: false,
+    dev: options.dev ?? false,
     mode: "string",
     security: {
       allowedHosts: ["localhost"],
@@ -237,6 +240,72 @@ describe("route middleware: directory scope for API routes", () => {
     const response = await client.get("/api/admin/stats");
     expect(response.status).toBe(200);
     expect(trace).toEqual(["admin:in", "handler", "admin:out"]);
+  });
+
+  it("[RMW-20] production loads each middleware module once; dev loads it for every request", async () => {
+    for (const dev of [false, true]) {
+      let loads = 0;
+      const counted: MiddlewareModule = {
+        load: async () => {
+          loads += 1;
+          return [tag("folder")];
+        },
+      };
+      const manifest = appManifest(
+        [defineRoute("/", { id: "/", component: () => "home" })],
+        {
+          routes: {},
+          directories: { "": counted },
+          pages: { "/": [""] },
+          apis: { "/api/a": [""] },
+        },
+        [{ id: "/api/a", path: "/api/a", load: async () => apiRoute({ GET: () => json(1) }) }],
+      );
+      trace = [];
+      const client = boot(manifest, { dev });
+      for (const path of ["/", "/api/a", "/", "/api/a"]) {
+        expect((await client.get(path)).status).toBe(200);
+      }
+      expect(trace.filter((entry) => entry === "folder:in")).toHaveLength(4);
+      expect(loads).toBe(dev ? 4 : 1);
+    }
+  });
+
+  it("[RMW-21] a middleware module that failed to load is tried again, and never lets a request pass", async () => {
+    let loads = 0;
+    const flaky: MiddlewareModule = {
+      load: async () => {
+        loads += 1;
+        if (loads === 1) throw new Error("disk");
+        return loads === 2 ? "not a list" : [tag("folder")];
+      },
+    };
+    let handled = 0;
+    const client = boot(
+      appManifest(
+        [],
+        { routes: {}, directories: { "": flaky }, pages: {}, apis: { "/api/a": [""] } },
+        [
+          {
+            id: "/api/a",
+            path: "/api/a",
+            load: async () =>
+              apiRoute({
+                GET: () => {
+                  handled += 1;
+                  return json(1);
+                },
+              }),
+          },
+        ],
+      ),
+    );
+    expect((await client.get("/api/a")).status).toBe(500);
+    expect((await client.get("/api/a")).status).toBe(500);
+    expect(handled).toBe(0);
+    expect((await client.get("/api/a")).status).toBe(200);
+    expect((await client.get("/api/a")).status).toBe(200);
+    expect(loads).toBe(3);
   });
 
   it("[RMW-17] a folder middleware that refuses keeps the API handler from running", async () => {

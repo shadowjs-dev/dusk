@@ -72,6 +72,11 @@ function app() {
             kinds: ["WS"],
             load: async () => ({
               WS: {
+                upgrade(event) {
+                  event.cookies.set("room", "7");
+                  event.responseHeaders.append("set-cookie", "raw=1; Path=/");
+                  return undefined;
+                },
                 open(ws, event) {
                   ws.send(event.clientAddress ?? "missing address");
                 },
@@ -122,6 +127,12 @@ describe("Cloudflare WebSocket bridge", () => {
     socket?.message(new Uint8Array([1, 2]).buffer);
     expect(socket?.sent).toEqual(["127.0.0.1", "hello", new Uint8Array([1, 2])]);
     socket?.close();
+  });
+  it("[CF-WS-06] sends the cookies the upgrade hook set with the 101", async () => {
+    runtime();
+    const response = await app().fetch(request());
+    const names = response.headers.getSetCookie().map((line) => line.split("=")[0]);
+    expect(names.sort()).toEqual(["raw", "room"]);
   });
   it("[CF-WS-02] refuses a foreign origin before creating a native pair", async () => {
     const fake = runtime();

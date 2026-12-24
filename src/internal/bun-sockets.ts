@@ -101,6 +101,7 @@ export function createBunListen(
           const headers = new Headers(decision.headers);
           for (const name of ["upgrade", "connection", "sec-websocket-accept"])
             headers.delete(name);
+          for (const cookie of decision.cookies ?? []) headers.append("set-cookie", cookie);
           if (bunServer.upgrade(request, { data: { decision }, headers })) return undefined;
           decision.abandon?.();
           return new Response(null, { status: 503 });

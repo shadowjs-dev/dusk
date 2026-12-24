@@ -1,19 +1,30 @@
+import { runMiddleware } from "./middleware-chain";
 import { folderChain } from "./route-middleware";
-import type { Middleware, RouteMiddlewareManifest } from "./types";
+import type { RequestEvent, RouteMiddlewareManifest } from "./types";
 
 /**
- * The `_middleware` folders above an API route, in run order (outermost first). The handler loads this module only when
- * the app has a `_middleware` file, so an app without one does not carry the folder chain for its API routes.
+ * Runs the `_middleware` folders above an API route (outermost first) around the route. The handler loads this module
+ * only when the app has a `_middleware` file, so an app without one does not carry the folder chain for its API routes.
  *
- * @param manifest The middleware manifest, if any.
+ * @param config The handler's configuration: the middleware manifest, if any, and whether it runs in dev (where modules
+ *   are loaded for every request).
  * @param id The API route id.
- * @returns The middleware to run before the route module's own.
+ * @param event The request event.
+ * @param final Runs the route, with the route module's own middleware.
+ * @returns What the chain answered.
  * @internal
  */
-export async function apiMiddlewareFor(
-  manifest: RouteMiddlewareManifest | undefined,
+export async function runApiMiddleware(
+  config: {
+    readonly dev: boolean;
+    readonly manifest: { readonly middleware?: RouteMiddlewareManifest };
+  },
   id: string,
-): Promise<Middleware[]> {
-  if (manifest === undefined) return [];
-  return folderChain(manifest, manifest.apis[id] ?? []);
+  event: RequestEvent,
+  final: () => Response | Promise<Response>,
+): Promise<Response> {
+  const manifest = config.manifest.middleware;
+  const chain =
+    manifest === undefined ? [] : await folderChain(manifest, manifest.apis[id] ?? [], config.dev);
+  return runMiddleware(chain, event, final);
 }

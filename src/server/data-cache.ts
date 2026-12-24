@@ -32,7 +32,7 @@
 import { hashKey, type QueryKey } from "@shadow-js/query";
 import { type CacheLifeProfile, cacheLifeOf, resolveCacheLife } from "../shared/cache-life";
 import { DuskError, getRequestEvent, tryGetRequestEvent } from "./context";
-import { createKeyLock, encodeValue, type KVStore } from "./kv-store";
+import { createKeyLock, encodeValue, KV_LIMITS, type KVStore } from "./kv-store";
 import { createPurgeGuard, createRefreshBackoff, keepAlive } from "./stores/revalidation";
 import { createSingleFlight } from "./stores/single-flight";
 import type { RequestEvent } from "./types";
@@ -131,6 +131,12 @@ interface Stored {
   readonly freshUntil: number | null;
   readonly staleUntil: number | null;
   readonly tags: readonly string[];
+}
+
+/** What one run gives its callers: the value, and the purge mark taken before the run (see `PurgeGuard`). @internal */
+interface Computed<T> {
+  readonly value: T;
+  readonly mark: number;
 }
 
 /** The lifetimes of one call, in seconds (`false`: never). @internal */
@@ -246,7 +252,13 @@ export function createDataCache(options: DataCacheOptions): DataCache {
     ((error: unknown) => console.error("[dusk] data cache refresh failed", error));
   const lock = createKeyLock();
 
-  const storeKeyOf = (key: QueryKey): string => `${prefix}${hashKey(key)}`;
+  /** The key of an entry. One that is longer than a store takes is kept under its digest. */
+  const storeKeyOf = async (key: QueryKey): Promise<string> => {
+    const plain = `${prefix}${hashKey(key)}`;
+    return plain.length <= KV_LIMITS.maxKeyLength
+      ? plain
+      : `${prefix}sha256:${await digestOf(plain)}`;
+  };
   const tagKeyOf = (tag: string): string => `${prefix}tag:${tag}`;
 
   /** Adds or removes a store key from a tag's list, under the lock of that tag. */
@@ -272,7 +284,7 @@ export function createDataCache(options: DataCacheOptions): DataCache {
     storeKey: string,
     life: Life,
     tags: readonly string[],
-  ): Promise<T> => {
+  ): Promise<Computed<T>> => {
     const mark = guard.mark();
     const value = await fn(signal);
     const storedAt = now();
@@ -284,11 +296,11 @@ export function createDataCache(options: DataCacheOptions): DataCache {
     try {
       encodeValue(data, maxValueBytes);
     } catch (error) {
-      if (error instanceof RangeError) return value;
+      if (error instanceof RangeError) return { value, mark };
       throw error;
     }
     // A purge of one of the tags began while the function ran: its value may be what the purge removed.
-    if (guard.touched(mark, tags)) return value;
+    if (guard.touched(mark, tags)) return { value, mark };
     const ttl =
       staleUntil === null ? undefined : Math.max(1, Math.ceil((staleUntil - now()) / 1000));
     // The value is computed and good: a store that fails now (an outage) must not fail the loader that asked for it. The
@@ -298,12 +310,14 @@ export function createDataCache(options: DataCacheOptions): DataCache {
       await kv.set(storeKey, data, ttl === undefined ? undefined : { ttlSeconds: ttl });
       stored = true;
       for (const tag of tags) await index(tag, storeKey, true);
+      // A purge that ran while the entry was being written may have looked before it was there.
+      if (guard.touched(mark, tags)) await kv.delete(storeKey);
     } catch (error) {
       report(error);
       // An entry no tag lists could never be purged by `revalidateTag`: drop it rather than keep it unreachable.
       if (stored) await kv.delete(storeKey).catch(report);
     }
-    return value;
+    return { value, mark };
   };
 
   /**
@@ -343,7 +357,7 @@ export function createDataCache(options: DataCacheOptions): DataCache {
       }
       const life = lifeOf(call, profiles);
       const tags = tagsOf(call.tags);
-      const storeKey = storeKeyOf(call.key);
+      const storeKey = await storeKeyOf(call.key);
       if (call.bypass === true) return fn(call.signal ?? new AbortController().signal);
       // A store that cannot be read is a cache miss, not a failed request: the error is reported (as the page cache does)
       // and the function computes fresh data.
@@ -361,10 +375,17 @@ export function createDataCache(options: DataCacheOptions): DataCache {
         }
       }
       // Every caller after the first gets a copy: the value is JSON, so a caller changing its own cannot reach the others.
-      return flights.run(storeKey, (signal) => compute(fn, signal, storeKey, life, tags), {
-        signal: call.signal,
-        clone: (value) => structuredClone(value),
-      });
+      for (;;) {
+        const joined = guard.mark();
+        const made = await flights.run(
+          storeKey,
+          (signal) => compute(fn, signal, storeKey, life, tags),
+          { signal: call.signal, clone: (result) => structuredClone(result) },
+        );
+        // A run that began before a purge this call came after may hold what the purge removed: the call asks again. The
+        // next run begins after that purge, so this ends.
+        if (made.mark >= joined || !guard.touched(made.mark, tags)) return made.value;
+      }
     },
     async cachedFetch<T>(
       input: string | URL,

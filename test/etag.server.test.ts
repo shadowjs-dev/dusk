@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   apiRoute,
   createHandler,
@@ -17,7 +17,7 @@ import { allFeatures } from "./support/features";
 const SOURCE = `
 import { defineRoute } from "@shadow-js/router";
 function Text(props) { return <p class={props.cls}>{props.text}</p>; }
-const cached = defineRoute("/cached", { id: "cached", component: () => <Text cls="cached" text="stable page" /> });
+const cached = defineRoute("/cached", { id: "cached", component: () => <Text cls="cached" text="stable page é 漢 😀" /> });
 const dyn = defineRoute("/dyn", { id: "dyn", component: () => <Text cls="dyn" text="dynamic page" /> });
 const headed = defineRoute("/headed", { id: "headed", component: () => <Text cls="headed" text="headed page" /> });
 export const routes = [cached, dyn, headed];
@@ -252,5 +252,24 @@ describe("[G-B7] entity tags and If-None-Match", () => {
     const handler = await boot({ cache: { etag: false } });
     const response = await handler.fetch(conditional("/api/tag", '"v1"'));
     expect(response.status).toBe(304);
+  });
+
+  it("[SSR-BYTES-1] a buffered page is encoded once, and Content-Length counts the bytes that are sent", async () => {
+    const handler = await boot();
+    const encode = vi.spyOn(TextEncoder.prototype, "encode");
+    try {
+      const response = await handler.fetch(at("/cached"));
+      expect(response.status).toBe(200);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const pages = encode.mock.calls.filter(
+        ([text]) => text?.includes("<!doctype html>") === true,
+      );
+      expect(pages).toHaveLength(1);
+      expect(Number(response.headers.get("content-length"))).toBe(bytes.byteLength);
+      expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(new TextDecoder().decode(bytes)).toContain("stable page é 漢 😀");
+    } finally {
+      encode.mockRestore();
+    }
   });
 });

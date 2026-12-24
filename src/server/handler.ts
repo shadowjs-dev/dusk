@@ -365,7 +365,7 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       }
       error = target;
     }
-    const description = describeError(error, event.dev);
+    const description = describeError(error, event);
     const phase: ErrorPhase = event.route.kind === "api" ? "api" : "request";
     if (description.report) report(error, phase, event);
     const headers = new Headers(description.headers);
@@ -401,6 +401,7 @@ export function createHandler(options: HandlerOptions): DuskHandler {
           secureHeaderEntries(config.headers, true),
         ] as const);
   let finishModule: typeof import("./finish") | undefined;
+  let apiMiddleware: typeof import("./api-middleware") | undefined;
 
   const noEtag = (event: EventState, h: Headers): boolean =>
     !h.has("etag") && !(config.cacheEtag && event.route.kind === "page" && h.has("content-length"));
@@ -483,7 +484,13 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     // A request id the route or the handler set (an app can echo the client's `X-Request-Id`) is kept.
     // `security.requestId: false` omits it on every answer; a function names the id.
     if (config.requestId !== false && !headers.has("x-request-id")) {
-      headers.set("x-request-id", config.requestId(event));
+      try {
+        headers.set("x-request-id", config.requestId(event));
+      } catch (error) {
+        // The app's function failed (or its id is no header value): the answer goes out with the request's own id.
+        report(error, "request", event);
+        headers.set("x-request-id", event.id);
+      }
     }
     if (canFinishSync && noEtag(event, headers)) {
       const answered = inPlace
@@ -497,7 +504,13 @@ export function createHandler(options: HandlerOptions): DuskHandler {
     }
     return (async (): Promise<Response> => {
       finishModule ??= await import("./finish");
-      const answered = await finishModule.finishAnswer(event, response, headers, config.cacheEtag);
+      const answered = await finishModule.finishAnswer(
+        event,
+        response,
+        headers,
+        config.cacheEtag,
+        (error) => report(error, "request", event),
+      );
       return event.obs?.done(answered) ?? answered;
     })();
   };
@@ -825,16 +838,11 @@ export function createHandler(options: HandlerOptions): DuskHandler {
           if (resolution.canonical !== undefined) {
             return redirectResponse(`${resolution.canonical}${event.url.search}`, 308);
           }
-          if (config.manifest.middleware === undefined) {
-            return resolution.capability.dispatch(event, resolution.hit, resolution.extra);
-          }
-          const folders = await (await import("./api-middleware")).apiMiddlewareFor(
-            config.manifest.middleware,
-            resolution.hit.id,
-          );
-          return runMiddleware(folders, event, async () =>
-            resolution.capability.dispatch(event, resolution.hit, resolution.extra),
-          );
+          const dispatch = (): Response | Promise<Response> =>
+            resolution.capability.dispatch(event, resolution.hit, resolution.extra);
+          if (config.manifest.middleware === undefined) return dispatch();
+          apiMiddleware ??= await import("./api-middleware");
+          return apiMiddleware.runApiMiddleware(config, resolution.hit.id, event, dispatch);
         }
         case "allow":
           // A path two routes share, and a method neither answers by name: the refusal lists both routes' methods.
@@ -1205,10 +1213,12 @@ export function createHandler(options: HandlerOptions): DuskHandler {
       },
       (error: unknown) => {
         clearTimeout(timer);
-        void work.catch((late: unknown) => {
-          // The race already answered; a later failure of the abandoned work must not vanish.
-          if (late !== error) report(late, "request", event);
-        });
+        // The race already answered: a late response is released, and a later failure of the abandoned work is reported.
+        void work
+          .then((late) => late.body?.cancel())
+          .catch((late: unknown) => {
+            if (late !== error) report(late, "request", event);
+          });
         return finishResponse(event, failureResponse(event, error));
       },
     );

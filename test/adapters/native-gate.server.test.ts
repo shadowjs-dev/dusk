@@ -77,6 +77,19 @@ describe("the native layers ask the gate about a file (NGATE)", () => {
     expect(await response.text()).toBe("hello from the file\n");
   });
 
+  it("[NGATE-01b] what the middleware varies on is added to the file's Accept-Encoding", async () => {
+    const dir = clientFolder();
+    const { handler } = fakeHandler(() =>
+      Promise.resolve({ kind: "serve", headers: new Headers({ vary: "Cookie" }) }),
+    );
+    const response = await fetchOver(handler, dir)(
+      new Request("http://app.test/hello.txt"),
+      "10.0.0.7",
+    );
+    expect(response.headers.get("vary")).toBe("Accept-Encoding, Cookie");
+    await response.body?.cancel();
+  });
+
   it("[NGATE-02] a refusal of the middleware is the answer: the file is not read into the response", async () => {
     const dir = clientFolder();
     const { handler, asked } = fakeHandler(() =>

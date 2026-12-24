@@ -93,7 +93,7 @@ export function createObserver(
   tracer: TracerLike | undefined,
   dev: boolean,
   report: Shared["report"],
-  describe: (error: unknown, dev: boolean) => { readonly status: number },
+  describe: (error: unknown) => { readonly status: number },
 ): Observer | undefined {
   const { serverTiming, metrics } = options;
   if (
@@ -131,7 +131,7 @@ export function createObserver(
     statusOf: (error) =>
       typeof error === "object" && error !== null && Reflect.get(error, "kind") === "redirect"
         ? undefined
-        : describe(error, false).status,
+        : describe(error).status,
     tracing: tracer !== undefined,
     timing,
     header: timing && timingOptions?.header !== false,

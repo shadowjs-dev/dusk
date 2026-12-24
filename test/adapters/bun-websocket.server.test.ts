@@ -14,10 +14,12 @@ afterEach(async () => {
 function fakeBun() {
   let options: BunNativeOptions | undefined;
   let data: BunSocketData | undefined;
-  const upgrade = vi.fn((_request: Request, init: { data: BunSocketData }) => {
-    data = init.data;
-    return true;
-  });
+  const upgrade = vi.fn(
+    (_request: Request, init: { data: BunSocketData; headers?: HeadersInit }) => {
+      data = init.data;
+      return true;
+    },
+  );
   const stop = vi.fn(async () => undefined);
   vi.stubGlobal("Bun", {
     serve(init: BunNativeOptions) {
@@ -77,6 +79,11 @@ function app(maxMessageBytes = 16): Handler {
           kinds: ["WS"],
           load: async () => ({
             WS: {
+              upgrade(event) {
+                event.cookies.set("room", "7");
+                event.responseHeaders.append("set-cookie", "raw=1; Path=/");
+                return undefined;
+              },
               open(ws) {
                 ws.send("welcome");
               },
@@ -116,6 +123,14 @@ const peer = (fake: ReturnType<typeof fakeBun>) => ({
 });
 
 describe("Bun WebSocket bridge", () => {
+  it("[BUN-WS-07] the cookies the upgrade hook set are among the headers of the upgrade", async () => {
+    const fake = await boot(app());
+    await fake.options.fetch(request(), peer(fake));
+    const headers = new Headers(fake.upgrade.mock.calls[0]?.[1].headers);
+    const names = headers.getSetCookie().map((line) => line.split("=")[0]);
+    expect(names.sort()).toEqual(["raw", "room"]);
+  });
+
   it("[BUN-WS-06] an accepted upgrade cannot start a second session", async () => {
     const fake = await boot(app());
     await fake.options.fetch(request(), peer(fake));

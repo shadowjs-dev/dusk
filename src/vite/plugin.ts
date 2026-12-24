@@ -201,10 +201,17 @@ function consumerOf(
   return context.environment?.config.consumer ?? (ssr === true ? "server" : "client");
 }
 
+/** The last segment of a path or module id. */
+function lastSegment(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
 /**
- * Removes the `//#region <path>` and `//#endregion` marker lines the bundler writes into unminified
- * output. The path in them is relative to wherever the build was started, so they would make the
- * same sources produce different files (and different content hashes) in different folders.
+ * Removes the marker lines the bundler writes into unminified output to name each module: `//#region <path>` and
+ * `//#endregion`, or `// <path>` in newer versions. The path in them is relative to wherever the build was started, so
+ * they would make the same sources produce different files (and different content hashes) in different folders, and they
+ * can hold the folder names of the machine that built the app. A `// <path>` line is removed only when it names a module
+ * of the chunk: every other comment is the code's own.
  * @internal
  * @example stripRegionComments("//#region x\nconst a = 1;\n//#endregion\n", false)?.code;
  * @since 1.0.0
@@ -212,19 +219,39 @@ function consumerOf(
 export function stripRegionComments(
   code: string,
   withMap: boolean,
+  moduleIds: readonly string[] = [],
 ): { code: string; map: ReturnType<MagicString["generateMap"]> | null } | null {
-  if (!code.includes("//#")) return null;
+  if (!/^\/\//m.test(code)) return null;
+  // By last segment, so a chunk of thousands of modules is not searched once for every comment.
+  const modules = new Map<string, string[]>();
+  for (const id of moduleIds) {
+    const path = id.replaceAll("\\", "/");
+    const known = modules.get(lastSegment(path));
+    if (known === undefined) modules.set(lastSegment(path), [path]);
+    else known.push(path);
+  }
+  const namesModule = (line: string): boolean => {
+    if (!line.startsWith("// ")) return false;
+    const path = line
+      .slice(3)
+      .replaceAll("\\", "/")
+      .replace(/^(?:\.\.\/)+/, "");
+    const candidates = modules.get(lastSegment(path)) ?? [];
+    return candidates.some((id) => id === path || id.endsWith(`/${path}`));
+  };
   const magic = new MagicString(code);
   let removed = false;
   let start = 0;
   while (start <= code.length) {
     let end = code.indexOf("\n", start);
     if (end === -1) end = code.length;
-    const line = code.slice(start, end);
-    if (line.startsWith("//#region ") || line === "//#endregion") {
-      // The line break goes with the line, so no empty line is left behind.
-      magic.remove(start, Math.min(end + 1, code.length));
-      removed = true;
+    if (code.startsWith("//", start)) {
+      const line = code.slice(start, end);
+      if (line.startsWith("//#region ") || line === "//#endregion" || namesModule(line)) {
+        // The line break goes with the line, so no empty line is left behind.
+        magic.remove(start, Math.min(end + 1, code.length));
+        removed = true;
+      }
     }
     start = end + 1;
   }
@@ -1302,8 +1329,8 @@ export function duskCore(
       if (source === FILE_IMAGES_ID) return RESOLVED_PREFIX + source;
       return null;
     },
-    renderChunk(code, _chunk, outputOptions) {
-      return stripRegionComments(code, Boolean(outputOptions.sourcemap));
+    renderChunk(code, chunk, outputOptions) {
+      return stripRegionComments(code, Boolean(outputOptions.sourcemap), chunk.moduleIds);
     },
     generateBundle(_outputOptions, bundle) {
       // The first line of defense for `process.env`: a server secret whose value is in a browser chunk fails the

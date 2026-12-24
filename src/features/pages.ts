@@ -230,7 +230,7 @@ export function pages(options: PagesOptions = {}): DuskFeature {
         final: () => Promise<Response>,
       ): Promise<Response> => {
         const chain = pageMatcher.match(event.url.pathname, visibilityOf(event));
-        const middleware = await pageMiddlewareFor(config.manifest.middleware, chain);
+        const middleware = await pageMiddlewareFor(config.manifest.middleware, chain, config.dev);
         return runMiddleware(middleware, event, final);
       };
 
@@ -269,7 +269,7 @@ export function pages(options: PagesOptions = {}): DuskFeature {
         // The gate checks the middleware of the target, private routes included: the browser may render them next.
         // A browser that maps its address to another route (`routePath`) names that route; the chain runs for it.
         const chain = pageMatcher.match(`${config.base}${route ?? path}`, "all");
-        const middleware = await pageMiddlewareFor(config.manifest.middleware, chain);
+        const middleware = await pageMiddlewareFor(config.manifest.middleware, chain, config.dev);
         // The chain sees the TARGET as `event.url` (path and search) and `isNavigationCheck`, so a redirect
         // from it can carry `redirect_url` = the target, exactly as for a document request.
         const target = new URL(`${config.base}${path}${search}`, event.url.origin);

@@ -119,6 +119,7 @@ describe("the Cloudflare Worker with the file gate", () => {
         "      if (path === '/private.txt') return { kind: 'answer', response: new Response('Unauthorized', { status: 401 }) };",
         "      const headers = new Headers({ 'x-gate': 'passed' });",
         "      headers.append('set-cookie', 'seen=1; Path=/');",
+        "      headers.set('vary', 'Cookie');",
         "      return { kind: 'serve', headers };",
         "    },",
         "  };",
@@ -144,7 +145,10 @@ describe("the Cloudflare Worker with the file gate", () => {
         const path = new URL(request.url).pathname;
         asked.push(path);
         if (path === "/robots.txt" || path === "/private.txt") {
-          return new Response(path === "/robots.txt" ? ROBOTS : "secret", { status: 200 });
+          return new Response(path === "/robots.txt" ? ROBOTS : "secret", {
+            status: 200,
+            headers: { vary: "Accept-Encoding" },
+          });
         }
         return new Response("missing", { status: 404 });
       },
@@ -167,6 +171,7 @@ describe("the Cloudflare Worker with the file gate", () => {
     expect(await answer.text()).toBe(ROBOTS);
     expect(answer.headers.get("x-gate")).toBe("passed");
     expect(answer.headers.get("set-cookie")).toContain("seen=1");
+    expect(answer.headers.get("vary")).toBe("Accept-Encoding, Cookie");
     expect(asked).toEqual(["/robots.txt"]);
     expect(gated).toEqual(["/robots.txt"]);
   });

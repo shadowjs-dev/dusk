@@ -94,12 +94,11 @@ export async function rpcStreamResponse(
     ),
     handler: (value, current) => checked(() => definition.handler(value, current)),
   };
-  let resolveAbort: (() => void) | undefined;
-  const aborted = new Promise<{ readonly aborted: true }>((resolve) => {
-    resolveAbort = () => resolve({ aborted: true });
-  });
+  // What ends the wait in progress when the stream is aborted. One slot, not one promise raced for every item: a race
+  // adds a reaction to the long-lived promise each time, and they stay until the stream ends.
+  let abandon: (() => void) | undefined;
   const onLinkedAbort = (): void => {
-    resolveAbort?.();
+    abandon?.();
   };
   abort.signal.addEventListener("abort", onLinkedAbort, { once: true });
   let iterator: AsyncIterator<unknown> | undefined;
@@ -143,7 +142,7 @@ export async function rpcStreamResponse(
     invoke(() => encoder.encode(formatSseEvent({ event: name, data: serialize(payload) })));
   const fail = (error: unknown): void => {
     if (finished) return;
-    const description = describeError(error, event.dev);
+    const description = describeError(error, event);
     if (description.report) rt.report(error, "rpc", event);
     let bytes: Uint8Array;
     try {
@@ -152,7 +151,7 @@ export async function rpcStreamResponse(
       // App-provided public error data and development messages can exceed the frame budget or fail serialization.
       // The client still receives a bounded terminal refusal rather than an unexplained truncated body.
       rt.report(formatError, "rpc", event);
-      bytes = frame("error", { error: errorBody(describeError(formatError, false), event.id) });
+      bytes = frame("error", { error: errorBody(describeError(formatError), event.id) });
     }
     controller?.enqueue(bytes);
     cleanup();
@@ -166,12 +165,13 @@ export async function rpcStreamResponse(
     if (controller !== undefined) fail(error);
   }, options.maxDurationMs);
   const wait = async <T>(operation: Promise<T>): Promise<T> => {
-    const result = await Promise.race([
-      operation.then((value) => ({ aborted: false as const, value })),
-      aborted,
-    ]);
-    if (result.aborted || abort.signal.aborted) throw abort.signal.reason;
-    return result.value;
+    const value = await new Promise<T>((resolve, reject) => {
+      abandon = () => reject(abort.signal.reason);
+      operation.then(resolve, reject);
+      if (abort.signal.aborted) abandon();
+    });
+    if (abort.signal.aborted) throw abort.signal.reason;
+    return value;
   };
 
   try {

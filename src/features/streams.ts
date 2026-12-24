@@ -286,6 +286,10 @@ export function streams(): DuskFeature {
               connection: "Upgrade",
               "sec-websocket-accept": accept,
             },
+            cookies: [
+              ...event.responseHeaders.getSetCookie(),
+              ...(event.hasCookies ? event.cookies.serialized() : []),
+            ],
             limits: socketLimits,
             startMessages: start,
             start,
